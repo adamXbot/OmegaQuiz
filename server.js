@@ -49,6 +49,7 @@ const express = require('express');
 const http = require('http');
 const crypto = require('crypto');
 const net = require('net');
+const zlib = require('zlib');
 const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 const { QUESTIONS: DEFAULT_QUESTIONS, BONUS_QUESTIONS: DEFAULT_BONUS } = require('./questions');
@@ -428,11 +429,70 @@ function loadQuestionsFromDisk() {
     return { main: [], bonus: [] };
   }
 }
-function saveQuestionsToDisk() {
+// Atomic UTF-8 file write (tmp + rename) with cleanup if either write or rename fails.
+function writeFileAtomic(file, content) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
   try {
-    const dir = path.dirname(QUESTIONS_PATH);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(QUESTIONS_PATH, JSON.stringify({ main: questions, bonus: bonusQuestions }, null, 2), 'utf8');
+    fs.writeFileSync(tmp, content, 'utf8');
+    matchDataDirOwner(tmp);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
+}
+
+// Content-addressed in-memory cache of decoded question images, served via
+// GET /media/q/:hash so live WebSocket snapshots carry a 40-byte URL instead
+// of repeating 256 KB base64 strings across every phone and screen.
+// Keyed with HMAC(COOKIE_SECRET, dataUri) so hashes are stable across restarts
+// with a persistent COOKIE_SECRET while preventing unauthenticated membership probes.
+let questionMediaByHash = new Map(); // hash -> { mime, raw, gzip, etag }
+let questionMediaUrlByUri = new Map(); // dataUri -> '/media/q/<hash>'
+function refreshQuestionMediaIndex() {
+  const nextByHash = new Map();
+  const nextUrlByUri = new Map();
+  const indexOne = q => {
+    if (!q || typeof q.image !== 'string' || !q.image) return;
+    if (nextUrlByUri.has(q.image)) return;
+    const prevUrl = questionMediaUrlByUri.get(q.image);
+    if (prevUrl) {
+      const prevHash = prevUrl.slice('/media/q/'.length);
+      const prevEntry = questionMediaByHash.get(prevHash);
+      if (prevEntry) {
+        nextByHash.set(prevHash, prevEntry);
+        nextUrlByUri.set(q.image, prevUrl);
+        return;
+      }
+    }
+    const m = q.image.match(/^data:([a-z0-9.+/-]+);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!m) return;
+    const mime = m[1].toLowerCase();
+    if (!QUESTION_IMAGE_MIME_ALLOW.includes(mime)) return;
+    const hash = crypto.createHmac('sha256', COOKIE_SECRET).update(q.image).digest('hex').slice(0, 32);
+    let entry = nextByHash.get(hash) || questionMediaByHash.get(hash);
+    if (!entry) {
+      const raw = Buffer.from(m[2], 'base64');
+      const gzip = mime === 'image/svg+xml' ? zlib.gzipSync(raw, { level: 6 }) : null;
+      entry = { mime, raw, gzip, etag: 'W/"' + hash + '"' };
+    }
+    nextByHash.set(hash, entry);
+    nextUrlByUri.set(q.image, '/media/q/' + hash);
+  };
+  questions.forEach(indexOne);
+  bonusQuestions.forEach(indexOne);
+  questionMediaByHash = nextByHash;
+  questionMediaUrlByUri = nextUrlByUri;
+}
+function questionImageUrl(q) {
+  if (!q || !q.image) return '';
+  return questionMediaUrlByUri.get(q.image) || q.image;
+}
+function saveQuestionsToDisk() {
+  refreshQuestionMediaIndex();
+  try {
+    writeFileAtomic(QUESTIONS_PATH, JSON.stringify({ main: questions, bonus: bonusQuestions }, null, 2));
   } catch (e) {
     logJson('warn', 'failed to persist questions', { error: e.message });
   }
@@ -441,6 +501,7 @@ function saveQuestionsToDisk() {
   const loaded = loadQuestionsFromDisk();
   questions = loaded.main;
   bonusQuestions = loaded.bonus;
+  refreshQuestionMediaIndex();
 }
 
 // ----------------------------------------------------------------------------
@@ -476,13 +537,16 @@ function readPack(id) {
     main: bank.main, bonus: bank.bonus
   };
 }
+// Stat-cached pack summaries (including negative-cached corrupt files by mtime+size):
+// avoids re-reading and regex-validating multi-MB base64 images when nothing changed.
+const packSummaryCache = new Map(); // id -> { mtimeMs, size, summary } (summary=null for unreadable)
 function writePack(pack) {
   const file = packPath(pack.id);
-  fs.mkdirSync(PACKS_DIR, { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(pack, null, 2) + '\n', 'utf8');
-  matchDataDirOwner(tmp);
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, JSON.stringify(pack, null, 2) + '\n');
+  try {
+    const st = fs.statSync(file);
+    packSummaryCache.set(pack.id, { mtimeMs: st.mtimeMs, size: st.size, summary: packSummary(pack) });
+  } catch { packSummaryCache.delete(pack.id); }
 }
 function packSummary(pack) {
   const all = [...pack.main, ...pack.bonus];
@@ -494,14 +558,39 @@ function packSummary(pack) {
   };
 }
 function listPacks() {
-  if (!fs.existsSync(PACKS_DIR)) return [];
+  if (!fs.existsSync(PACKS_DIR)) { packSummaryCache.clear(); return []; }
   const out = [];
+  const seen = new Set();
   for (const name of fs.readdirSync(PACKS_DIR)) {
     if (!name.endsWith('.json')) continue;
     const id = name.slice(0, -5);
     if (!PACK_ID_RE.test(id)) continue;
-    try { out.push(packSummary(readPack(id))); }
-    catch (e) { logJson('warn', 'packs.unreadable', { id, error: e.message }); }
+    seen.add(id);
+    let st = null;
+    try {
+      const file = packPath(id);
+      st = fs.statSync(file);
+      const cached = packSummaryCache.get(id);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        if (cached.summary) out.push(cached.summary);
+        continue;
+      }
+      const pack = readPack(id);
+      if (pack) {
+        const summary = packSummary(pack);
+        packSummaryCache.set(id, { mtimeMs: st.mtimeMs, size: st.size, summary });
+        out.push(summary);
+      } else {
+        packSummaryCache.set(id, { mtimeMs: st.mtimeMs, size: st.size, summary: null });
+      }
+    } catch (e) {
+      if (st) packSummaryCache.set(id, { mtimeMs: st.mtimeMs, size: st.size, summary: null });
+      else packSummaryCache.delete(id);
+      logJson('warn', 'packs.unreadable', { id, error: e.message });
+    }
+  }
+  for (const id of packSummaryCache.keys()) {
+    if (!seen.has(id)) packSummaryCache.delete(id);
   }
   return out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
 }
@@ -527,17 +616,18 @@ function autoSnapshotBank(reason) {
   const title = `Auto: ${reason} (${new Date().toLocaleString('en-AU', { hour12: false })})`.slice(0, PACK_TITLE_MAX);
   const pack = savePackFromBank({ title, tagline: branding.tagline, category: branding.quizCategory, auto: true });
   const autos = listPacks().filter(p => p.auto);
-  autos.slice(PACK_AUTO_KEEP).forEach(p => { try { fs.unlinkSync(packPath(p.id)); } catch {} });
+  autos.slice(PACK_AUTO_KEEP).forEach(p => { try { fs.unlinkSync(packPath(p.id)); packSummaryCache.delete(p.id); } catch {} });
   return pack;
 }
 function deletePack(id) {
   const file = packPath(id);
   if (!fs.existsSync(file)) return false;
   fs.unlinkSync(file);
+  packSummaryCache.delete(id);
   return true;
 }
 function broadcastPacks() {
-  broadcast({ type: 'packs:list', packs: listPacks() }, c => c.role === 'admin');
+  sendToSet(adminSockets, { type: 'packs:list', packs: listPacks() });
 }
 
 // ----------------------------------------------------------------------------
@@ -656,7 +746,7 @@ function logEvent(type, msg, meta) {
   const e = { ts: Date.now(), type, msg, meta: meta || null };
   eventLog.unshift(e);
   if (eventLog.length > MAX_LOG) eventLog.pop();
-  broadcast({ type: 'admin:event', event: e }, c => c.role === 'admin');
+  sendToSet(adminSockets, { type: 'admin:event', event: e });
 }
 
 // --- Game state ---
@@ -684,7 +774,9 @@ function newGame({ joinCode } = {}) {
     bonusIndex: 0,
     inBonus: false,
     players: new Map(),
+    playersByEmail: new Map(),
     currentAnswers: new Map(),
+    presenterHistoryCache: null,
     // Per-question change tracking — reset alongside currentAnswers.
     changesThisQuestion: 0,             // total change events
     playersChangedThisQuestion: new Set(), // distinct players who changed
@@ -723,22 +815,28 @@ function sessionPath(id) {
   return path.join(SESSIONS_DIR, `${id}.json`);
 }
 function sessionStats(players, main, bonus) {
-  const perQuestion = [];
-  const add = (label, q) => {
-    const counts = [0, 0, 0, 0];
-    let answered = 0, correct = 0, asked = 0;
-    players.forEach(p => {
-      const h = (p.history || []).find(e => e.label === label);
-      if (!h) return;
-      asked++;
-      if (h.answer != null && h.answer >= 0 && h.answer < 4) { counts[h.answer]++; answered++; }
-      if (h.correct) correct++;
-    });
-    if (asked) perQuestion.push({ label, q: q.q, correct: q.correct, asked, answered, correctCount: correct, counts });
+  const buckets = new Map();
+  const order = [];
+  const register = (label, q) => {
+    const entry = { label, q: q.q, correct: q.correct, asked: 0, answered: 0, correctCount: 0, counts: [0, 0, 0, 0] };
+    buckets.set(label, entry);
+    order.push(entry);
   };
-  main.forEach((q, i) => add(`Q${i + 1}`, q));
-  bonus.forEach((q, i) => add(`B${i + 1}`, q));
-  return perQuestion;
+  main.forEach((q, i) => register(`Q${i + 1}`, q));
+  bonus.forEach((q, i) => register(`B${i + 1}`, q));
+  players.forEach(p => {
+    const hist = p.history;
+    if (!hist || !hist.length) return;
+    for (let i = 0; i < hist.length; i++) {
+      const h = hist[i];
+      const b = buckets.get(h.label);
+      if (!b) continue;
+      b.asked++;
+      if (h.answer != null && h.answer >= 0 && h.answer < 4) { b.counts[h.answer]++; b.answered++; }
+      if (h.correct) b.correctCount++;
+    }
+  });
+  return order.filter(b => b.asked > 0);
 }
 function recordSession(outcome) {
   if (game.recorded) return null;
@@ -753,28 +851,29 @@ function recordSession(outcome) {
   const bonus = bonusQuestions.map(textOnly);
   const playersOut = players
     .map(p => ({ name: p.name, email: p.email || '', answeredScore: p.answeredScore, alive: p.alive, history: (p.history || []).map(h => ({ label: h.label, answer: h.answer, correct: !!h.correct, wasAlive: !!h.wasAlive })) }))
-    .sort((a, b) => b.answeredScore - a.answeredScore || a.name.localeCompare(b.name));
+    .sort((a, b) => b.answeredScore - a.answeredScore || NAME_COLLATOR.compare(a.name, b.name));
   const startedAt = game.startedAt ? new Date(game.startedAt).toISOString() : null;
   const title = `${sanitizeToText(branding.quizTitle || branding.companyName || 'Omega Quiz')} — ${now.toLocaleString('en-AU', { hour12: false })}`.slice(0, 120);
+  const perQuestion = sessionStats(players, main, bonus);
   const rec = {
     id, title, outcome, startedAt, endedAt: now.toISOString(),
     quizTitle: sanitizeToText(branding.quizTitle || ''), tagline: sanitizeToText(branding.tagline || ''), category: branding.quizCategory || '',
     joinCode: game.joinCode,
     questions: { main, bonus },
     players: playersOut,
-    stats: { playerCount: players.length, aliveAtEnd: players.filter(p => p.alive).length, questionsAsked: sessionStats(players, main, bonus).length, perQuestion: sessionStats(players, main, bonus) },
+    stats: { playerCount: players.length, aliveAtEnd: players.filter(p => p.alive).length, questionsAsked: perQuestion.length, perQuestion },
     lifelinesUsed: { ...game.lifelinesUsed }
   };
   try {
-    fs.mkdirSync(SESSIONS_DIR, { recursive: true });
     const file = sessionPath(id);
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(rec, null, 2) + '\n', 'utf8');
-    matchDataDirOwner(tmp);
-    fs.renameSync(tmp, file);
+    writeFileAtomic(file, JSON.stringify(rec, null, 2) + '\n');
+    try {
+      const st = fs.statSync(file);
+      sessionSummaryCache.set(id, { mtimeMs: st.mtimeMs, size: st.size, summary: sessionSummary(rec) });
+    } catch { sessionSummaryCache.delete(id); }
     game.recorded = true;
     logEvent('admin', `Session recorded (${outcome}): ${rec.title} — ${players.length} player${players.length === 1 ? '' : 's'}, ${rec.stats.questionsAsked} question${rec.stats.questionsAsked === 1 ? '' : 's'}`);
-    broadcast({ type: 'sessions:list', sessions: listSessions() }, c => c.role === 'admin');
+    if (adminSockets.size > 0) sendToSet(adminSockets, { type: 'sessions:list', sessions: listSessions() });
     return rec;
   } catch (e) {
     logJson('warn', 'sessions.write-failed', { error: e.message });
@@ -800,13 +899,40 @@ function sessionSummary(rec) {
   return { id: rec.id, title: rec.title, outcome: rec.outcome, startedAt: rec.startedAt, endedAt: rec.endedAt, quizTitle: rec.quizTitle, category: rec.category,
     playerCount: rec.stats.playerCount, aliveAtEnd: rec.stats.aliveAtEnd, questionsAsked: rec.stats.questionsAsked, totalQuestions: rec.questions.main.length, top };
 }
+// Stat-cached session summaries: avoids re-reading and parsing every past
+// session JSON file from disk when a game ends or an admin connects.
+const sessionSummaryCache = new Map(); // id -> { mtimeMs, size, summary }
 function listSessions() {
-  if (!fs.existsSync(SESSIONS_DIR)) return [];
+  if (!fs.existsSync(SESSIONS_DIR)) { sessionSummaryCache.clear(); return []; }
   const out = [];
+  const seen = new Set();
   for (const name of fs.readdirSync(SESSIONS_DIR)) {
     if (!name.endsWith('.json')) continue;
-    const rec = readSession(name.slice(0, -5));
-    if (rec) out.push(sessionSummary(rec));
+    const id = name.slice(0, -5);
+    if (!SESSION_ID_RE.test(id)) continue;
+    seen.add(id);
+    try {
+      const file = sessionPath(id);
+      const st = fs.statSync(file);
+      const cached = sessionSummaryCache.get(id);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        out.push(cached.summary);
+        continue;
+      }
+      const rec = readSession(id);
+      if (rec) {
+        const summary = sessionSummary(rec);
+        sessionSummaryCache.set(id, { mtimeMs: st.mtimeMs, size: st.size, summary });
+        out.push(summary);
+      } else {
+        sessionSummaryCache.delete(id);
+      }
+    } catch {
+      sessionSummaryCache.delete(id);
+    }
+  }
+  for (const id of sessionSummaryCache.keys()) {
+    if (!seen.has(id)) sessionSummaryCache.delete(id);
   }
   return out.sort((a, b) => String(b.endedAt || '').localeCompare(String(a.endedAt || '')));
 }
@@ -839,7 +965,7 @@ function openQuestionTimer() {
     if (game !== forGame || game.phase !== 'question' || game.answersLocked) return;
     game.answersLocked = true;
     const label = game.inBonus ? `B${game.bonusIndex + 1}` : `Q${game.questionIndex + 1}`;
-    logEvent('timer', `Time is up on ${label} — answers locked (${answeredAliveCount()} of ${survivors().length} answered)`);
+    logEvent('timer', `Time is up on ${label} — answers locked (${answeredAliveCount()} of ${aliveCount()} answered)`);
     pushAll();
   }, seconds * 1000);
   if (questionTimer.unref) questionTimer.unref();
@@ -857,8 +983,10 @@ if (!CLI.command) persistJoinCode(game.joinCode);
 // and later rejoining with a code that no longer works.
 function startNewGame() {
   game.players.forEach(p => {
+    if (p.reconnectTimer) { clearTimeout(p.reconnectTimer); p.reconnectTimer = null; }
     const s = p.ws;
     if (!s) return;
+    untrackSocket(s);
     s.role = null;
     s.playerId = null;
     if (s.readyState === 1) { try { s.send(JSON.stringify({ type: 'game:reset' })); } catch {} }
@@ -894,16 +1022,29 @@ function reconnectRemainingMs(player, now = Date.now()) {
 function isWithinReconnectWindow(player, now = Date.now()) {
   return reconnectRemainingMs(player, now) > 0;
 }
+function clearPlayerReconnectTimer(p) {
+  if (p && p.reconnectTimer) {
+    clearTimeout(p.reconnectTimer);
+    p.reconnectTimer = null;
+  }
+}
 function scheduleReconnectExpiryPush(playerId) {
+  const p = game.players.get(playerId);
+  if (!p) return;
+  clearPlayerReconnectTimer(p);
+  const forGame = game;
   const timer = setTimeout(() => {
+    if (game !== forGame) return;
     const cur = game.players.get(playerId);
     if (!cur) return;
+    cur.reconnectTimer = null;
     if (cur.disconnectedAt && (Date.now() - cur.disconnectedAt) >= PLAYER_RECONNECT_WINDOW_MS && !cur.ws) {
       logEvent('disconnect-final', `${cur.name} reconnect window expired`, { playerId: cur.id });
+      pushRosterChange();
     }
-    pushRosterChange();
   }, PLAYER_RECONNECT_WINDOW_MS + 500);
   timer.unref?.();
+  p.reconnectTimer = timer;
 }
 
 // Reset per-question answer state — answers and the change counters that
@@ -1142,6 +1283,7 @@ const _crcTable = (function() {
   return t;
 })();
 function crc32(buf) {
+  if (typeof zlib.crc32 === 'function') return zlib.crc32(buf) >>> 0;
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) c = _crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
@@ -1162,7 +1304,6 @@ function colName(idx) {
 }
 // Build a ZIP archive in memory. `files` is { 'path/in/zip': Buffer }.
 function zipFiles(files) {
-  const zlib = require('zlib');
   const parts = [];
   const cdEntries = [];
   let offset = 0;
@@ -1889,11 +2030,39 @@ function validateBranding(raw, { tolerant = false } = {}) {
 }
 
 function saveBranding(next) {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  writeFileAtomic(CONFIG_PATH, JSON.stringify(next, null, 2));
 }
 
 let branding = loadBranding();
+
+// Pre-serialised HTTP cache for /branding.json (full + lite without logoDataUri).
+// Rebuilt only when branding mutates, avoiding per-request JSON.stringify,
+// weak-ETag hashing, and compression during join bursts.
+let brandingHttpCache = { full: null, lite: null };
+function buildJsonCacheEntry(obj) {
+  const raw = Buffer.from(JSON.stringify(obj), 'utf8');
+  // Weak ETag is valid across br/gzip/identity encodings (RFC 9110) and matches proxies that weaken ETags.
+  const etag = 'W/"' + crypto.createHash('sha256').update(raw).digest('base64url').slice(0, 16) + '"';
+  const gzip = zlib.gzipSync(raw, { level: 6 });
+  const br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+  return { raw, gzip, br, etag };
+}
+function etagMatches(ifNoneMatch, etag) {
+  if (!ifNoneMatch || typeof ifNoneMatch !== 'string') return false;
+  const norm = s => s.trim().replace(/^W\//, '');
+  const target = norm(etag);
+  return ifNoneMatch.split(',').some(part => {
+    const t = part.trim();
+    return t === '*' || norm(t) === target;
+  });
+}
+function refreshBrandingCache() {
+  brandingHttpCache.full = buildJsonCacheEntry(branding);
+  brandingHttpCache.lite = branding.logoDataUri
+    ? buildJsonCacheEntry({ ...branding, logoDataUri: '' })
+    : brandingHttpCache.full;
+}
+refreshBrandingCache();
 
 // Resolution order for the URL used in QR codes, magic links, and the boot banner:
 //   1. runtime admin override   (branding.publicBaseUrl)
@@ -2189,19 +2358,27 @@ function keysStatus() {
 const MIN_RECOVERY_TOKEN_LENGTH = 16;
 function reloadSecretsFromDisk() {
   if (!AUTO_PROVISION_SECRETS) return [];
-  let r;
-  try { r = readSecretsFile(); }
+  let st;
+  try { st = fs.statSync(SECRETS_PATH); }
   catch (e) {
     if (e.code !== 'ENOENT') logJson('warn', 'auth.secrets.reload-failed', { error: e.message });
     return [];
   }
-  if (r.mtimeMs === secretsFileMtimeMs) return [];
-  secretsFileMtimeMs = r.mtimeMs;
-  storedSecrets = r.parsed;
+  if (st.mtimeMs === secretsFileMtimeMs) return [];
+  let parsed;
+  try {
+    const raw = JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8'));
+    parsed = (raw && typeof raw === 'object') ? raw : {};
+  } catch (e) {
+    if (e.code !== 'ENOENT') logJson('warn', 'auth.secrets.reload-failed', { error: e.message });
+    return [];
+  }
+  secretsFileMtimeMs = st.mtimeMs;
+  storedSecrets = parsed;
   const changed = [];
   for (const role of ['host', 'admin']) {
     if (recoveryTokenSource(role) !== 'file') continue;
-    const next = r.parsed[role + 'Token'];
+    const next = parsed[role + 'Token'];
     if (typeof next !== 'string' || next === recoveryTokenFor(role)) continue;
     if (next.length < MIN_RECOVERY_TOKEN_LENGTH) {
       logJson('warn', 'auth.recovery-token.ignored', { role, reason: `shorter than ${MIN_RECOVERY_TOKEN_LENGTH} chars` });
@@ -2465,13 +2642,8 @@ function ipToBytes(ip) {
   return null;
 }
 
-function ipMatchesCidr(ip, cidr) {
-  const [range, prefixRaw] = String(cidr || '').split('/');
-  const ipBytes = ipToBytes(ip);
-  const rangeBytes = ipToBytes(range);
-  const prefix = Number(prefixRaw);
-  if (!ipBytes || !rangeBytes || ipBytes.length !== rangeBytes.length) return false;
-  if (!Number.isInteger(prefix) || prefix < 0 || prefix > ipBytes.length * 8) return false;
+function bytesMatchPrefix(ipBytes, rangeBytes, prefix) {
+  if (ipBytes.length !== rangeBytes.length) return false;
   let bitsLeft = prefix;
   for (let i = 0; i < ipBytes.length && bitsLeft > 0; i++) {
     const bits = Math.min(8, bitsLeft);
@@ -2482,21 +2654,42 @@ function ipMatchesCidr(ip, cidr) {
   return true;
 }
 
-function isCloudflareEdgeIp(ip) {
-  const normalized = normalizeIp(ip);
-  if (!net.isIP(normalized)) return false;
-  return CLOUDFLARE_EDGE_CIDRS.some(cidr => ipMatchesCidr(normalized, cidr));
+function ipMatchesCidr(ip, cidr) {
+  const [range, prefixRaw] = String(cidr || '').split('/');
+  const ipBytes = ipToBytes(ip);
+  const rangeBytes = ipToBytes(range);
+  const prefix = Number(prefixRaw);
+  if (!ipBytes || !rangeBytes || ipBytes.length !== rangeBytes.length) return false;
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > ipBytes.length * 8) return false;
+  return bytesMatchPrefix(ipBytes, rangeBytes, prefix);
 }
 
-// "Looks like a reverse proxy" — true if the socket peer is in a range that
-// can't be a public-internet client. Used by the 'auto' TRUST_PROXY mode to
-// decide whether to honour X-Forwarded-For. Railway, Render and Fly all front
-// the app from a private/CGN range; legitimate browser clients never connect
-// from one. False positives cost very little (an attacker who somehow makes a
-// direct connection from a private network gets to spoof their own rate-limit
-// bucket); false negatives break rate limits entirely (the v1.1.0 bug).
-function isPrivateOrLoopbackIp(ip) {
-  const bytes = ipToBytes(ip);
+// Pre-parse static Cloudflare edge CIDRs once at startup into IPv4 / IPv6 tables.
+const CLOUDFLARE_V4_CIDRS = [];
+const CLOUDFLARE_V6_CIDRS = [];
+for (const cidr of CLOUDFLARE_EDGE_CIDRS) {
+  const [range, prefixRaw] = cidr.split('/');
+  const bytes = ipToBytes(range);
+  const prefix = Number(prefixRaw);
+  if (bytes && Number.isInteger(prefix)) {
+    (bytes.length === 4 ? CLOUDFLARE_V4_CIDRS : CLOUDFLARE_V6_CIDRS).push({ bytes, prefix });
+  }
+}
+
+function isCloudflareEdgeBytes(ipBytes) {
+  if (!ipBytes) return false;
+  const list = ipBytes.length === 4 ? CLOUDFLARE_V4_CIDRS : CLOUDFLARE_V6_CIDRS;
+  for (let i = 0; i < list.length; i++) {
+    if (bytesMatchPrefix(ipBytes, list[i].bytes, list[i].prefix)) return true;
+  }
+  return false;
+}
+
+function isCloudflareEdgeIp(ip) {
+  return isCloudflareEdgeBytes(ipToBytes(ip));
+}
+
+function isPrivateOrLoopbackBytes(bytes) {
   if (!bytes) return false;
   if (bytes.length === 4) {
     if (bytes[0] === 10) return true;                                      // 10.0.0.0/8
@@ -2508,11 +2701,16 @@ function isPrivateOrLoopbackIp(ip) {
     return false;
   }
   // IPv6: loopback ::1, ULA fc00::/7, link-local fe80::/10
-  if (bytes.every(b => b === 0)) return true; // unspecified treated as loopback-ish
-  if (bytes.slice(0, 15).every(b => b === 0) && bytes[15] === 1) return true; // ::1
+  let allZero = true;
+  for (let i = 0; i < 15; i++) { if (bytes[i] !== 0) { allZero = false; break; } }
+  if (allZero && (bytes[15] === 0 || bytes[15] === 1)) return true; // :: or ::1
   if ((bytes[0] & 0xfe) === 0xfc) return true; // fc00::/7
   if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true; // fe80::/10
   return false;
+}
+
+function isPrivateOrLoopbackIp(ip) {
+  return isPrivateOrLoopbackBytes(ipToBytes(ip));
 }
 
 // Reads a comma-separated forwarding header from the RIGHT. Every honest proxy
@@ -2557,8 +2755,15 @@ function getClientIp(req, policy = TRUST_PROXY_POLICY) {
   if (policy.mode === 'never') return remote || 'unknown';
   const headers = (req && req.headers) || {};
   const always = policy.mode === 'always';
-  const fromCloudflare = isCloudflareEdgeIp(remote);
-  if (!(always || fromCloudflare || isPrivateOrLoopbackIp(remote))) return remote || 'unknown';
+  let fromCloudflare = false;
+  if (!always) {
+    const remoteBytes = ipToBytes(remote);
+    const isPrivate = isPrivateOrLoopbackBytes(remoteBytes);
+    if (!isPrivate) {
+      fromCloudflare = isCloudflareEdgeBytes(remoteBytes);
+      if (!fromCloudflare) return remote || 'unknown';
+    }
+  }
   const hops = Number.isInteger(policy.hops) && policy.hops > 1 ? policy.hops : 1;
   if (always || fromCloudflare) {
     const cf = forwardedIpFromRight(headers['cf-connecting-ip'], 1);
@@ -2577,6 +2782,19 @@ function getClientIp(req, policy = TRUST_PROXY_POLICY) {
 // nonce="..." attribute that matches the CSP header. style-src keeps
 // `'unsafe-inline'` because we use plenty of inline style="..." attributes
 // (CSS-based exfiltration is a far narrower attack class than JS injection).
+// Default static CSP for non-HTML routes. Routes that emit inline <script nonce="...">
+// overwrite this header via applyNonceCsp() so Express path variants (trailing slashes,
+// uppercase) can never miss their nonce or framability headers.
+const STATIC_CSP_DENY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+function applyNonceCsp(res, { framable = false } = {}) {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  res.locals.cspNonce = nonce;
+  if (framable) res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Content-Security-Policy',
+    `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors ${framable ? "'self'" : "'none'"}; form-action 'self'`
+  );
+  return nonce;
+}
 app.use((req, res, next) => {
   // /health is exempt from HTTPS enforcement: platform health checkers
   // (Fly, Render, load balancers) probe the internal port over plain HTTP
@@ -2594,51 +2812,83 @@ app.use((req, res, next) => {
     }
     return res.redirect(301, base + req.url);
   }
-  // Per-response nonce. 16 random bytes → 24-char base64 string. Stash on
-  // res.locals so the HTML-serving helper can read it.
-  res.locals.cspNonce = crypto.randomBytes(16).toString('base64');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  // The admin's question preview frames the board and the presenter view
-  // (same origin only, and only their ?preview=1 mode, which never opens a
-  // WebSocket). Everything else refuses to be framed.
-  const framable = (req.path === '/host' || req.path === '/present') && req.query && req.query.preview === '1';
-  res.setHeader('X-Frame-Options', framable ? 'SAMEORIGIN' : 'DENY');
+  res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   if (process.env.NODE_ENV === 'production') {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
-  res.setHeader('Content-Security-Policy', [
-    "default-src 'self'",
-    `script-src 'self' 'nonce-${res.locals.cspNonce}'`,
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
-    "connect-src 'self' ws: wss:",
-    "font-src 'self'",
-    "object-src 'none'",
-    "base-uri 'self'",
-    framable ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
-    "form-action 'self'"
-  ].join('; '));
+  res.setHeader('Content-Security-Policy', STATIC_CSP_DENY);
   next();
 });
 
-// Cache the HTML pages at boot so we can do a cheap string substitute
-// per request rather than re-reading from disk. Each contains the literal
-// placeholder __CSP_NONCE__ on its inline <script> tags; we replace it with
-// the per-response nonce just before sending.
-const HTML_CACHE = {};
+// Cache the HTML pages pre-split around __CSP_NONCE__ at boot so per-request
+// nonce substitution is an O(1) string concat instead of scanning 70–180 KB.
+const HTML_PARTS = {};
 function loadHtml(name) {
-  HTML_CACHE[name] = fs.readFileSync(path.join(__dirname, 'public', name), 'utf8');
+  HTML_PARTS[name] = fs.readFileSync(path.join(__dirname, 'public', name), 'utf8').split('__CSP_NONCE__');
 }
 ['index.html', 'host.html', 'admin.html', 'present.html'].forEach(loadHtml);
-function serveHtmlWithNonce(name, res) {
-  const html = HTML_CACHE[name];
-  if (!html) { res.status(500).send('html cache miss: ' + name); return; }
-  const nonce = res.locals.cspNonce || '';
-  // Replace every occurrence of __CSP_NONCE__ with the per-response nonce.
+function parseAcceptEncoding(req) {
+  const ae = req && req.headers && req.headers['accept-encoding'];
+  let brQ = 0, gzipQ = 0;
+  if (!ae || typeof ae !== 'string') return { brQ, gzipQ };
+  for (const part of ae.split(',')) {
+    const segs = part.trim().split(';');
+    const enc = segs[0].trim().toLowerCase();
+    if (enc !== 'br' && enc !== 'gzip') continue;
+    let q = 1;
+    for (let i = 1; i < segs.length; i++) {
+      const m = segs[i].trim().match(/^q\s*=\s*([0-9.]+)$/i);
+      if (m) { q = parseFloat(m[1]); break; }
+    }
+    if (!Number.isFinite(q) || q <= 0) continue;
+    if (enc === 'br' && q > brQ) brQ = q;
+    if (enc === 'gzip' && q > gzipQ) gzipQ = q;
+  }
+  return { brQ, gzipQ };
+}
+function preferredEncoding(req) {
+  const { brQ, gzipQ } = parseAcceptEncoding(req);
+  if (brQ > 0 && brQ >= gzipQ) return 'br';
+  if (gzipQ > 0) return 'gzip';
+  return '';
+}
+function acceptsGzip(req) {
+  return parseAcceptEncoding(req).gzipQ > 0;
+}
+function serveHtmlWithNonce(name, req, res, { framable = false } = {}) {
+  const parts = HTML_PARTS[name];
+  if (!parts) { res.status(500).send('html cache miss: ' + name); return; }
+  const nonce = applyNonceCsp(res, { framable });
+  const html = parts.length === 2 ? (parts[0] + nonce + parts[1]) : parts.join(nonce);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(html.split('__CSP_NONCE__').join(nonce));
+  res.setHeader('Vary', 'Accept-Encoding');
+  const enc = preferredEncoding(req);
+  if (enc === 'br') {
+    zlib.brotliCompress(html, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }, (err, buf) => {
+      if (res.headersSent || res.destroyed) return;
+      try {
+        if (err) { res.send(html); return; }
+        res.setHeader('Content-Encoding', 'br');
+        res.send(buf);
+      } catch {}
+    });
+    return;
+  }
+  if (enc === 'gzip') {
+    zlib.gzip(html, { level: 4 }, (err, buf) => {
+      if (res.headersSent || res.destroyed) return;
+      try {
+        if (err) { res.send(html); return; }
+        res.setHeader('Content-Encoding', 'gzip');
+        res.send(buf);
+      } catch {}
+    });
+    return;
+  }
+  res.send(html);
 }
 
 // --- Auth middleware ---
@@ -2661,20 +2911,49 @@ function requireRole(...roles) {
 }
 
 // --- Helpers ---
-function publicPlayers() {
-  return [...game.players.values()].map(p => ({
-    id: p.id, name: p.name, alive: p.alive, score: p.answeredScore
-  }));
+const NAME_COLLATOR = new Intl.Collator();
+const hostSockets = new Set();
+const presentSockets = new Set();
+const adminSockets = new Set();
+function untrackSocket(ws) {
+  hostSockets.delete(ws);
+  presentSockets.delete(ws);
+  adminSockets.delete(ws);
 }
-function survivors() { return [...game.players.values()].filter(p => p.alive); }
+function makeLiveAnswerTally(counts, answeredAlive, aliveTotal, eliminatedCounts, answeredEliminated, eliminatedTotal) {
+  if (game.phase !== 'question') return null;
+  return {
+    counts,
+    answeredAlive,
+    aliveTotal,
+    eliminatedCounts,
+    answeredEliminated,
+    eliminatedTotal,
+    eliminatedOptions: [...game.eliminatedOptions],
+    changeEvents: game.changesThisQuestion,
+    playersWhoChanged: game.playersChangedThisQuestion.size
+  };
+}
+
+function survivors() {
+  const out = [];
+  game.players.forEach(p => { if (p.alive) out.push(p); });
+  return out;
+}
+function aliveCount() {
+  let n = 0;
+  game.players.forEach(p => { if (p.alive) n++; });
+  return n;
+}
 function answeredAliveCount() {
   let n = 0;
   game.currentAnswers.forEach((a, id) => { const p = game.players.get(id); if (p && p.alive) n++; });
   return n;
 }
-function topSurvivorsByScore(n = 5) {
-  return survivors()
-    .sort((a, b) => b.answeredScore - a.answeredScore || a.name.localeCompare(b.name))
+function topSurvivorsByScore(n = 5, aliveList = null) {
+  const list = aliveList ? [...aliveList] : survivors();
+  return list
+    .sort((a, b) => b.answeredScore - a.answeredScore || NAME_COLLATOR.compare(a.name, b.name))
     .slice(0, n)
     .map(p => ({ name: p.name, score: p.answeredScore }));
 }
@@ -2704,20 +2983,44 @@ function flushHeldSnapshots(ws) {
   ws.heldSnapshots = null;
   if (held && ws.readyState === 1) held.forEach(d => ws.send(d));
 }
+function sendToSet(socketSet, obj) {
+  if (!socketSet.size) return;
+  let msg = null;
+  const snapshot = SNAPSHOT_TYPES.has(obj.type);
+  socketSet.forEach(client => {
+    if (client.readyState !== 1) return;
+    if (msg === null) msg = JSON.stringify(obj);
+    if (snapshot) sendSnapshot(client, obj.type, msg);
+    else client.send(msg);
+  });
+}
 function broadcast(obj, filterFn = null) {
-  const msg = JSON.stringify(obj);
+  if (!wss.clients.size) return;
+  let msg = null;
   const snapshot = SNAPSHOT_TYPES.has(obj.type);
   wss.clients.forEach(client => {
     if (client.readyState !== 1) return;
     if (filterFn && !filterFn(client)) return;
+    if (msg === null) msg = JSON.stringify(obj);
     if (snapshot) sendSnapshot(client, obj.type, msg);
     else client.send(msg);
   });
 }
 
 function pushHostState() {
+  if (!hostSockets.size) return;
   const q = currentQuestion();
-  broadcast({
+  const players = [];
+  const aliveList = [];
+  let answeredAlive = 0;
+  game.players.forEach(p => {
+    players.push({ id: p.id, name: p.name, alive: p.alive, score: p.answeredScore });
+    if (p.alive) {
+      aliveList.push(p);
+      if (game.currentAnswers.has(p.id)) answeredAlive++;
+    }
+  });
+  sendToSet(hostSockets, {
     type: 'host:state',
     state: {
       phase: game.phase,
@@ -2732,12 +3035,12 @@ function pushHostState() {
       timer: timerState(),
       totalQuestions: questions.length,
       playerCount: game.players.size,
-      aliveCount: survivors().length,
+      aliveCount: aliveList.length,
       // Out of aliveCount, so eliminated players answering along (or those
       // just knocked out, at the reveal) never make it read "33 / 23".
-      answeredCount: answeredAliveCount(),
-      topSurvivors: topSurvivorsByScore(5),
-      players: publicPlayers(),
+      answeredCount: answeredAlive,
+      topSurvivors: topSurvivorsByScore(5, aliveList),
+      players,
       // Legacy boolean (true only when all three are used) — kept for back-compat
       // with older test harnesses. New clients use lifelinesUsed (per-type map).
       lifelineUsed: lifelinesAllUsed(),
@@ -2751,49 +3054,55 @@ function pushHostState() {
       audienceTally: game.audienceTally,
       currentQuestion: q ? {
         q: q.q, options: q.options,
-        image: q.image || '',
+        image: questionImageUrl(q),
         imageAlt: q.imageAlt || '',
         correct: game.phase === 'reveal' ? q.correct : null,
         lesson: game.phase === 'reveal' ? q.lesson : null
       } : null
     }
-    // Every socket that announced itself as the host screen (host or admin
-    // session), plus host-role sockets that never said hello — the latter is
-    // the pre-existing behaviour, kept for older harnesses.
-  }, c => c.screen === 'host' || c.role === 'host');
+  });
 }
 
 // The presenter view (/present): the facilitator's laptop while the board is
 // on the projector. It gets what the board gets plus what the board must
 // never show — the correct answer and lesson before the reveal, the
 // presenter notes, what comes next and who is still to answer.
-function presenterQuestionCard(q, label) {
+function presenterQuestionCard(q, label, { includeImage = true } = {}) {
   if (!q) return null;
-  return { label, q: q.q, options: q.options, correct: q.correct, lesson: q.lesson || '', notes: q.notes || '', image: q.image || '', imageAlt: q.imageAlt || '', seconds: questionSecondsFor(q) };
+  const card = { label, q: q.q, options: q.options, correct: q.correct, lesson: q.lesson || '', notes: q.notes || '', seconds: questionSecondsFor(q) };
+  if (includeImage) {
+    card.image = questionImageUrl(q);
+    card.imageAlt = q.imageAlt || '';
+  }
+  return card;
 }
 // What Next will bring up, as best we can tell before the reveal: the next
 // main question, the tiebreaker round (only if more than one player is
 // still in), the next tiebreaker, or the end of the game.
-function presenterNextUp() {
+function presenterNextUp(aliveTotal = aliveCount()) {
   if (game.phase === 'end') return null;
-  if (game.phase === 'lobby') return questions.length ? presenterQuestionCard(questions[0], 'Question 1') : null;
+  if (game.phase === 'lobby') return questions.length ? presenterQuestionCard(questions[0], 'Question 1', { includeImage: false }) : null;
   if (!game.inBonus) {
     const i = game.questionIndex + 1;
-    if (i < questions.length) return presenterQuestionCard(questions[i], `Question ${i + 1}`);
-    if (bonusQuestions.length && survivors().length > 1) {
-      return { ...presenterQuestionCard(bonusQuestions[0], 'Tiebreaker 1'), conditional: 'if more than one player is still in' };
+    if (i < questions.length) return presenterQuestionCard(questions[i], `Question ${i + 1}`, { includeImage: false });
+    if (bonusQuestions.length && aliveTotal > 1) {
+      return { ...presenterQuestionCard(bonusQuestions[0], 'Tiebreaker 1', { includeImage: false }), conditional: 'if more than one player is still in' };
     }
     return { label: 'End of game', end: true };
   }
   const i = game.bonusIndex + 1;
-  if (i < bonusQuestions.length && survivors().length > 1) return presenterQuestionCard(bonusQuestions[i], `Tiebreaker ${i + 1}`);
+  if (i < bonusQuestions.length && aliveTotal > 1) return presenterQuestionCard(bonusQuestions[i], `Tiebreaker ${i + 1}`, { includeImage: false });
   return { label: 'End of game', end: true };
+}
+function invalidatePresenterHistory() {
+  game.presenterHistoryCache = null;
 }
 // Every question already closed this game, oldest first, with how the room
 // answered it: the presenter's Back key shows these again without touching
 // the board. Images are left out to keep the snapshot small.
 function presenterHistory() {
   if (game.phase === 'lobby') return [];
+  if (game.presenterHistoryCache) return game.presenterHistoryCache;
   const closed = [];
   const mainCount = game.inBonus ? questions.length : game.questionIndex + (game.phase === 'reveal' ? 1 : 0);
   for (let i = 0; i < Math.min(mainCount, questions.length); i++) closed.push({ q: questions[i], label: `Question ${i + 1}`, key: `Q${i + 1}` });
@@ -2802,34 +3111,66 @@ function presenterHistory() {
     for (let i = 0; i < Math.min(bonusCount, bonusQuestions.length); i++) closed.push({ q: bonusQuestions[i], label: `Tiebreaker ${i + 1}`, key: `B${i + 1}` });
   }
   if (game.phase === 'reveal') closed.pop(); // the current reveal is the live card, not history
-  return closed.map(({ q, label, key }) => {
-    const counts = [0, 0, 0, 0];
-    let answered = 0, wasAlive = 0, correct = 0;
-    game.players.forEach(p => {
-      const h = (p.history || []).find(e => e.label === key);
-      if (!h) return;
-      if (h.wasAlive) wasAlive++;
-      if (h.answer != null && h.answer >= 0 && h.answer < 4) { counts[h.answer]++; answered++; }
-      if (h.correct && h.wasAlive) correct++;
-    });
-    return { label, q: q.q, options: q.options, correct: q.correct, lesson: q.lesson || '', notes: q.notes || '', tally: { counts, answered, wasAlive, correct } };
+  if (!closed.length) {
+    game.presenterHistoryCache = [];
+    return game.presenterHistoryCache;
+  }
+  const buckets = new Map();
+  const out = closed.map(({ q, label, key }) => {
+    const tally = { counts: [0, 0, 0, 0], answered: 0, wasAlive: 0, correct: 0 };
+    buckets.set(key, tally);
+    return { label, q: q.q, options: q.options, correct: q.correct, lesson: q.lesson || '', notes: q.notes || '', tally };
   });
+  game.players.forEach(p => {
+    const hist = p.history;
+    if (!hist || !hist.length) return;
+    for (let i = 0; i < hist.length; i++) {
+      const h = hist[i];
+      const t = buckets.get(h.label);
+      if (!t) continue;
+      if (h.wasAlive) t.wasAlive++;
+      if (h.answer != null && h.answer >= 0 && h.answer < 4) { t.counts[h.answer]++; t.answered++; }
+      if (h.correct && h.wasAlive) t.correct++;
+    }
+  });
+  game.presenterHistoryCache = out;
+  return out;
 }
-function presenterStillToAnswer() {
+function presenterStillToAnswer(aliveList = null) {
   if (game.phase !== 'question') return [];
-  return survivors()
-    .filter(p => !game.currentAnswers.has(p.id))
-    .map(p => ({ name: p.name, online: !!(p.ws && p.ws.readyState === 1) }))
-    .sort((a, b) => (a.online === b.online ? a.name.localeCompare(b.name) : a.online ? -1 : 1));
+  const src = aliveList || survivors();
+  const out = [];
+  for (let i = 0; i < src.length; i++) {
+    const p = src[i];
+    if (!game.currentAnswers.has(p.id)) {
+      out.push({ name: p.name, online: !!(p.ws && p.ws.readyState === 1) });
+    }
+  }
+  return out.sort((a, b) => (a.online === b.online ? NAME_COLLATOR.compare(a.name, b.name) : a.online ? -1 : 1));
 }
 function pushPresentState() {
-  // Most rooms never open /present: skip building the snapshot for nobody.
-  let any = false;
-  wss.clients.forEach(c => { if (c.screen === 'present') any = true; });
-  if (!any) return;
+  if (!presentSockets.size) return;
   const q = currentQuestion();
   const label = game.inBonus ? `Tiebreaker ${game.bonusIndex + 1}` : `Question ${game.questionIndex + 1}`;
-  broadcast({
+  const players = [];
+  const aliveList = [];
+  const counts = [0, 0, 0, 0];
+  const eliminatedCounts = [0, 0, 0, 0];
+  let answeredAlive = 0, answeredEliminated = 0, eliminatedTotal = 0;
+  const isQuestion = game.phase === 'question';
+  game.players.forEach(p => {
+    players.push({ id: p.id, name: p.name, alive: p.alive, score: p.answeredScore });
+    if (p.alive) aliveList.push(p);
+    else eliminatedTotal++;
+    const a = game.currentAnswers.get(p.id);
+    if (a != null && a >= 0 && a < 4) {
+      if (p.alive) { counts[a]++; answeredAlive++; }
+      else { eliminatedCounts[a]++; answeredEliminated++; }
+    }
+  });
+  const aliveTotal = aliveList.length;
+  const liveAnswerTally = makeLiveAnswerTally(counts, answeredAlive, aliveTotal, eliminatedCounts, answeredEliminated, eliminatedTotal);
+  sendToSet(presentSockets, {
     type: 'present:state',
     state: {
       phase: game.phase,
@@ -2843,89 +3184,98 @@ function pushPresentState() {
       totalQuestions: questions.length,
       totalBonus: bonusQuestions.length,
       playerCount: game.players.size,
-      aliveCount: survivors().length,
-      answeredCount: answeredAliveCount(),
-      topSurvivors: topSurvivorsByScore(5),
-      players: publicPlayers(),
+      aliveCount: aliveTotal,
+      answeredCount: answeredAlive,
+      topSurvivors: topSurvivorsByScore(5, aliveList),
+      players,
       lifelinesUsed: { ...game.lifelinesUsed },
       lifelineActive: game.lifelineActive ? { type: game.lifelineActive.type, voteCounts: tallyLifelineVotes() } : null,
       eliminatedOptions: game.eliminatedOptions,
       revealedCorrect: game.revealedCorrect,
       audienceTally: game.audienceTally,
-      liveAnswerTally: buildLiveAnswerTally(),
+      liveAnswerTally,
       currentQuestion: presenterQuestionCard(q, label),
-      nextUp: presenterNextUp(),
-      stillToAnswer: presenterStillToAnswer(),
+      nextUp: presenterNextUp(aliveTotal),
+      stillToAnswer: presenterStillToAnswer(aliveList),
       history: presenterHistory()
-    }
-  }, c => c.screen === 'present');
-}
-
-// The post-game review (every question with its answer). Only sent once the
-// game has ended, so it never bloats a mid-game push.
-function buildReview() {
-  return {
-    main:  questions.map(qq => ({ q: qq.q, options: qq.options, correct: qq.correct, lesson: qq.lesson, image: qq.image || '' })),
-    bonus: bonusQuestions.map(qq => ({ q: qq.q, options: qq.options, correct: qq.correct, lesson: qq.lesson, image: qq.image || '' }))
-  };
-}
-function playerStateMessage(p, review) {
-  const q = currentQuestion();
-  const myAnswer = game.currentAnswers.get(p.id);
-  // history is built incrementally by close-question; expose to the player
-  // so the "running correct" badge and post-game review have data to render.
-  const history = p.history || [];
-  const correctCount = history.reduce((n, h) => n + (h.correct ? 1 : 0), 0);
-  const answeredCount = history.reduce((n, h) => n + (h.answer != null ? 1 : 0), 0);
-  return JSON.stringify({
-    type: 'player:state',
-    state: {
-      phase: game.phase,
-      you: {
-        name: p.name, alive: p.alive,
-        score: p.answeredScore,
-        // Total questions the player got right across the whole game,
-        // including ones they answered after being eliminated (engagement mode).
-        correctCount,
-        answeredCount,
-        // Per-question record so the player can review at the end.
-        history,
-        answered: myAnswer != null,
-        myAnswer: myAnswer != null ? myAnswer : null
-      },
-      joinCode: game.joinCode,
-      questionIndex: game.questionIndex,
-      inBonus: game.inBonus,
-      rewinds: game.rewinds,
-      timer: timerState(),
-      totalQuestions: questions.length,
-      question: q ? {
-        q: q.q,
-        options: q.options,
-        image: q.image || '',
-        imageAlt: q.imageAlt || '',
-        eliminatedOptions: game.eliminatedOptions,
-        revealedCorrect: game.phase === 'reveal' ? q.correct : null,
-        audienceTally: game.phase === 'reveal' ? game.audienceTally : null,
-        // The "why" behind the answer, shown on the phone with the reveal.
-        lesson: game.phase === 'reveal' ? (q.lesson || '') : null
-      } : null,
-      lifelineActive: game.lifelineActive ? {
-        type: game.lifelineActive.type,
-        alreadyVoted: game.lifelineActive.votes.has(p.id)
-      } : null,
-      lifelineUsed: lifelinesAllUsed(),
-      lifelinesUsed: { ...game.lifelinesUsed },
-      review
     }
   });
 }
+
+// The post-game review (every question with its answer). Only sent once the
+// game has ended, so it never bloats a mid-game push. Images are omitted:
+// the player review screen and email export only render text.
+function buildReview() {
+  return {
+    main:  questions.map(qq => ({ q: qq.q, options: qq.options, correct: qq.correct, lesson: qq.lesson })),
+    bonus: bonusQuestions.map(qq => ({ q: qq.q, options: qq.options, correct: qq.correct, lesson: qq.lesson }))
+  };
+}
+function playerSharedStateTail(review) {
+  const q = currentQuestion();
+  const shared = {
+    phase: game.phase,
+    joinCode: game.joinCode,
+    questionIndex: game.questionIndex,
+    inBonus: game.inBonus,
+    rewinds: game.rewinds,
+    timer: timerState(),
+    totalQuestions: questions.length,
+    question: q ? {
+      q: q.q,
+      options: q.options,
+      image: questionImageUrl(q),
+      imageAlt: q.imageAlt || '',
+      eliminatedOptions: game.eliminatedOptions,
+      revealedCorrect: game.phase === 'reveal' ? q.correct : null,
+      audienceTally: game.phase === 'reveal' ? game.audienceTally : null,
+      // The "why" behind the answer, shown on the phone with the reveal.
+      lesson: game.phase === 'reveal' ? (q.lesson || '') : null
+    } : null,
+    lifelineUsed: lifelinesAllUsed(),
+    lifelinesUsed: { ...game.lifelinesUsed },
+    review
+  };
+  return JSON.stringify(shared).slice(1); // drops leading '{', retains trailing '}'
+}
+function playerStateMessageWithTail(p, sharedTail) {
+  const myAnswer = game.currentAnswers.get(p.id);
+  const history = p.history || [];
+  let correctCount = 0, answeredCount = 0;
+  for (let i = 0; i < history.length; i++) {
+    if (history[i].correct) correctCount++;
+    if (history[i].answer != null) answeredCount++;
+  }
+  const you = {
+    name: p.name, alive: p.alive,
+    score: p.answeredScore,
+    // Total questions the player got right across the whole game,
+    // including ones they answered after being eliminated (engagement mode).
+    correctCount,
+    answeredCount,
+    // Per-question record so the player can review at the end.
+    history,
+    answered: myAnswer != null,
+    myAnswer: myAnswer != null ? myAnswer : null
+  };
+  const lifelineActive = game.lifelineActive ? {
+    type: game.lifelineActive.type,
+    alreadyVoted: game.lifelineActive.votes.has(p.id)
+  } : null;
+  return '{"type":"player:state","state":{"you":' + JSON.stringify(you) + ',"lifelineActive":' + JSON.stringify(lifelineActive) + ',' + sharedTail + '}';
+}
+function playerStateMessage(p, review) {
+  return playerStateMessageWithTail(p, playerSharedStateTail(review));
+}
 function pushPlayerStates() {
-  // Build the review once per push, not per player.
+  if (!game.players.size) return;
+  // Build and serialise the shared state once per push, not per player.
   const review = game.phase === 'end' ? buildReview() : null;
+  let sharedTail = null;
   game.players.forEach(p => {
     if (!p.ws || p.ws.readyState !== 1) return;
-    sendSnapshot(p.ws, 'player:state', playerStateMessage(p, review));
+    if (sharedTail === null) sharedTail = playerSharedStateTail(review);
+    sendSnapshot(p.ws, 'player:state', playerStateMessageWithTail(p, sharedTail));
   });
 }
 function pushPlayerState(p) {
@@ -2933,55 +3283,34 @@ function pushPlayerState(p) {
   sendSnapshot(p.ws, 'player:state', playerStateMessage(p, game.phase === 'end' ? buildReview() : null));
 }
 
-function buildLiveAnswerTally() {
-  // Live snapshot of how alive players have answered the current question.
-  // Admin only — host shouldn't see this (would spoil the suspense).
-  if (game.phase !== 'question') return null;
+function pushAdminState() {
+  if (!adminSockets.size) return;
+  const q = currentQuestion();
+  const playersDetailed = [];
   const counts = [0, 0, 0, 0];
   const eliminatedCounts = [0, 0, 0, 0];
-  let answeredAlive = 0;
-  let aliveTotal = 0;
-  let answeredEliminated = 0;
-  let eliminatedTotal = 0;
+  let aliveTotal = 0, answeredAlive = 0, answeredEliminated = 0, eliminatedTotal = 0;
   game.players.forEach(p => {
+    const curAns = game.currentAnswers.has(p.id) ? game.currentAnswers.get(p.id) : null;
+    playersDetailed.push({
+      id: p.id, name: p.name, email: p.email,
+      alive: p.alive, score: p.answeredScore,
+      online: !!(p.ws && p.ws.readyState === 1),
+      disconnectedAt: p.disconnectedAt,
+      reconnectExpiresAt: p.disconnectedAt ? p.disconnectedAt + PLAYER_RECONNECT_WINDOW_MS : null,
+      joinedAt: p.joinedAt, lastSeen: p.lastSeen,
+      history: p.history,
+      currentAnswer: curAns
+    });
     if (p.alive) aliveTotal++;
     else eliminatedTotal++;
-    const a = game.currentAnswers.get(p.id);
-    if (a == null || a < 0 || a >= 4) return;
-    if (p.alive) {
-      counts[a]++;
-      answeredAlive++;
-    } else {
-      eliminatedCounts[a]++;
-      answeredEliminated++;
+    if (curAns != null && curAns >= 0 && curAns < 4) {
+      if (p.alive) { counts[curAns]++; answeredAlive++; }
+      else { eliminatedCounts[curAns]++; answeredEliminated++; }
     }
   });
-  return {
-    counts,
-    answeredAlive,
-    aliveTotal,
-    eliminatedCounts,
-    answeredEliminated,
-    eliminatedTotal,
-    eliminatedOptions: [...game.eliminatedOptions],
-    changeEvents: game.changesThisQuestion,
-    playersWhoChanged: game.playersChangedThisQuestion.size
-  };
-}
-
-function pushAdminState() {
-  const q = currentQuestion();
-  const playersDetailed = [...game.players.values()].map(p => ({
-    id: p.id, name: p.name, email: p.email,
-    alive: p.alive, score: p.answeredScore,
-    online: !!(p.ws && p.ws.readyState === 1),
-    disconnectedAt: p.disconnectedAt,
-    reconnectExpiresAt: p.disconnectedAt ? p.disconnectedAt + PLAYER_RECONNECT_WINDOW_MS : null,
-    joinedAt: p.joinedAt, lastSeen: p.lastSeen,
-    history: p.history,
-    currentAnswer: game.currentAnswers.has(p.id) ? game.currentAnswers.get(p.id) : null
-  }));
-  broadcast({
+  const liveAnswerTally = makeLiveAnswerTally(counts, answeredAlive, aliveTotal, eliminatedCounts, answeredEliminated, eliminatedTotal);
+  sendToSet(adminSockets, {
     type: 'admin:state',
     state: {
       phase: game.phase,
@@ -2995,35 +3324,67 @@ function pushAdminState() {
       totalBonus: bonusQuestions.length,
       reconnectWindowMs: PLAYER_RECONNECT_WINDOW_MS,
       playerCount: game.players.size,
-      aliveCount: survivors().length,
-      answeredCount: answeredAliveCount(),
+      aliveCount: aliveTotal,
+      answeredCount: answeredAlive,
       lifelineUsed: lifelinesAllUsed(),
       lifelinesUsed: { ...game.lifelinesUsed },
       lifelineActive: game.lifelineActive ? { type: game.lifelineActive.type, voteCounts: tallyLifelineVotes() } : null,
       eliminatedOptions: game.eliminatedOptions,
       revealedCorrect: game.revealedCorrect,
       audienceTally: game.audienceTally,
-      liveAnswerTally: buildLiveAnswerTally(),
+      liveAnswerTally,
       currentQuestionRef: q ? {
-        q: q.q, options: q.options, correct: q.correct, lesson: q.lesson, image: q.image || '', notes: q.notes || ''
+        q: q.q, options: q.options, correct: q.correct, lesson: q.lesson, image: questionImageUrl(q), notes: q.notes || ''
       } : null,
       players: playersDetailed
     }
-  }, c => c.role === 'admin');
+  });
 }
 
-function pushAll() { pushHostState(); pushPlayerStates(); pushAdminState(); pushPresentState(); }
+// Coalesce high-frequency dashboard pushes (joins, answers, votes, disconnects)
+// using a leading + trailing throttle so single events have 0 ms latency while
+// 150-player bursts push ~10–20 snapshots instead of 150+. Phase transitions
+// (pushAll) cancel any pending timer and flush immediately.
+const DASHBOARD_PUSH_INTERVAL_MS = 50;
+let dashboardPushTimer = null;
+let lastDashboardPushAt = 0;
+function flushDashboardPush() {
+  if (dashboardPushTimer) { clearTimeout(dashboardPushTimer); dashboardPushTimer = null; }
+  lastDashboardPushAt = Date.now();
+  pushHostState();
+  pushAdminState();
+  pushPresentState();
+}
+function scheduleDashboardPush() {
+  const now = Date.now();
+  const elapsed = now - lastDashboardPushAt;
+  if (!dashboardPushTimer && elapsed >= DASHBOARD_PUSH_INTERVAL_MS) {
+    flushDashboardPush();
+    return;
+  }
+  if (dashboardPushTimer) return;
+  dashboardPushTimer = setTimeout(flushDashboardPush, Math.max(10, DASHBOARD_PUSH_INTERVAL_MS - elapsed));
+  if (dashboardPushTimer.unref) dashboardPushTimer.unref();
+}
+
+function pushAll() {
+  if (dashboardPushTimer) { clearTimeout(dashboardPushTimer); dashboardPushTimer = null; }
+  lastDashboardPushAt = Date.now();
+  invalidatePresenterHistory();
+  pushHostState();
+  pushPlayerStates();
+  pushAdminState();
+  pushPresentState();
+}
 // One player's own view changed (their answer, vote, join or return). The
-// board and admin need the new counts and that phone needs its own state; no
-// other phone's screen depends on it. Answering used to re-send every phone
-// its whole state, question image included: 80 phones meant 80 × 80 messages
-// a question, and a 256 MB machine ran out of memory buffering them for
-// phones on weak Wi-Fi once a 150 KB screenshot was in the question.
-function pushPlayerChange(p) { pushHostState(); pushPlayerState(p); pushAdminState(); pushPresentState(); }
+// phone gets its updated state immediately; board, admin and presenter are
+// coalesced across bursts.
+function pushPlayerChange(p) { pushPlayerState(p); scheduleDashboardPush(); }
 // Someone left: only the board, admin and presenter show it.
-function pushRosterChange() { pushHostState(); pushAdminState(); pushPresentState(); }
+function pushRosterChange() { scheduleDashboardPush(); }
 
 function currentQuestion() {
+  if (game.phase !== 'question' && game.phase !== 'reveal') return null;
   if (game.inBonus) return bonusQuestions[game.bonusIndex] || null;
   return questions[game.questionIndex] || null;
 }
@@ -3128,51 +3489,52 @@ function hostAction(action, payload = {}) {
       if (!q) return;
       const qLabel = game.inBonus ? `B${game.bonusIndex + 1}` : `Q${game.questionIndex + 1}`;
 
-      const wasAliveIds = new Set([...game.players.values()].filter(p => p.alive).map(p => p.id));
+      let wasAliveCount = 0;
+      let survivorsAfter = 0;
+      const aliveBars = [0, 0, 0, 0];
+      const elimBars  = [0, 0, 0, 0];
+      let aliveTotal = 0, elimTotal = 0;
 
       game.players.forEach(p => {
+        const wasAlive = p.alive;
+        if (wasAlive) wasAliveCount++;
         const a = game.currentAnswers.get(p.id);
         const correct = a === q.correct;
         p.history.push({
           label: qLabel,
           answer: a == null ? null : a,
           correct: a == null ? false : correct,
-          wasAlive: p.alive
+          wasAlive
         });
-        if (!p.alive) return;
-        if (a == null || a !== q.correct) {
-          p.alive = false;
-          if (a == null) logEvent('timeout', `${p.name} eliminated — no answer on ${qLabel}`, { playerId: p.id });
-        } else {
-          p.answeredScore += 1;
+        if (wasAlive) {
+          if (a == null || a !== q.correct) {
+            p.alive = false;
+            if (a == null) logEvent('timeout', `${p.name} eliminated — no answer on ${qLabel}`, { playerId: p.id });
+          } else {
+            p.answeredScore += 1;
+            survivorsAfter++;
+          }
+        }
+        if (a != null) {
+          if (p.alive) { aliveBars[a]++; aliveTotal++; }
+          else { elimBars[a]++; elimTotal++; }
         }
       });
-
-      const aliveBars = [0,0,0,0];
-      const elimBars  = [0,0,0,0];
-      let aliveTotal = 0, elimTotal = 0;
-      game.players.forEach(p => {
-        const a = game.currentAnswers.get(p.id);
-        if (a == null) return;
-        if (p.alive) { aliveBars[a]++; aliveTotal++; }
-        else { elimBars[a]++; elimTotal++; }
-      });
-      game.audienceTally = { aliveBars, elimBars, aliveTotal, elimTotal, wasAliveCount: wasAliveIds.size };
+      game.audienceTally = { aliveBars, elimBars, aliveTotal, elimTotal, wasAliveCount };
 
       game.phase = 'reveal';
       game.revealedCorrect = q.correct;
+      invalidatePresenterHistory();
       clearQuestionTimer();
-      logEvent('reveal', `${qLabel} closed — ${survivors().length} survivors`);
+      logEvent('reveal', `${qLabel} closed — ${survivorsAfter} survivors`);
       pushAll();
       break;
     }
     case 'next-question': {
       if (game.phase !== 'reveal') return;
       if (game.inBonus) {
-        const aliveAfter = survivors();
-        if (aliveAfter.length === 1) {
-          game.phase = 'end';
-        } else if (aliveAfter.length === 0) {
+        const aliveAfterCount = aliveCount();
+        if (aliveAfterCount <= 1) {
           game.phase = 'end';
         } else {
           game.bonusIndex++;
@@ -3191,8 +3553,7 @@ function hostAction(action, payload = {}) {
       } else {
         game.questionIndex++;
         if (game.questionIndex >= questions.length) {
-          const alive = survivors();
-          if (alive.length > 1) {
+          if (aliveCount() > 1) {
             game.inBonus = true;
             game.bonusIndex = 0;
             game.phase = 'question';
@@ -3213,9 +3574,10 @@ function hostAction(action, payload = {}) {
           refillLifelinesIfDue({ eachQuestion: true });
         }
       }
+      invalidatePresenterHistory();
       openQuestionTimer(); // no-op unless a question just opened
-      if (game.phase === 'end') recordSession('ended');
-      pushAll();
+      try { pushAll(); }
+      finally { if (game.phase === 'end') recordSession('ended'); }
       break;
     }
     case 'reset-game': {
@@ -3247,6 +3609,7 @@ function hostAction(action, payload = {}) {
       clearQuestionTimer();
       game.recorded = false;
       game.startedAt = null;
+      invalidatePresenterHistory();
       game.players.forEach(p => { p.history = []; p.answeredScore = 0; p.alive = true; });
       broadcast({ type: 'game:lobby-return' }, c => c.role === 'player');
       logEvent('admin', `Back to the lobby from ${from} (players kept, scores cleared)`);
@@ -3288,8 +3651,9 @@ function hostAction(action, payload = {}) {
       game.audienceTally = null;
       game.revealedCorrect = null;
       game.lifelineActive = null;
+      invalidatePresenterHistory();
       openQuestionTimer();
-      logEvent('admin', `Rewound to question ${index + 1} — ${survivors().length} back in the running`);
+      logEvent('admin', `Rewound to question ${index + 1} — ${aliveCount()} back in the running`);
       pushAll();
       break;
     }
@@ -3297,10 +3661,13 @@ function hostAction(action, payload = {}) {
       const pid = payload.playerId;
       const p = game.players.get(pid);
       if (p) {
+        clearPlayerReconnectTimer(p);
         if (p.ws && p.ws.readyState === 1) p.ws.close();
         game.players.delete(pid);
+        if (game.playersByEmail.get(p.email) === p) game.playersByEmail.delete(p.email);
         game.currentAnswers.delete(pid);
-        pushAll();
+        invalidatePresenterHistory();
+        flushDashboardPush();
       }
       break;
     }
@@ -3323,6 +3690,7 @@ function applyPackBranding(data) {
     const validated = validateBranding(next, { tolerant: true });
     saveBranding(validated);
     branding = validated;
+    refreshBrandingCache();
     broadcast({ type: 'branding:updated' });
     return true;
   } catch (e) {
@@ -3353,7 +3721,7 @@ function adminAction(action, payload = {}, adminWs = null) {
       bonusQuestions = bank.bonus;
       saveQuestionsToDisk();
       logEvent('admin', `Questions updated (${questions.length} main, ${bonusQuestions.length} bonus)`);
-      broadcast({ type: 'admin:questions', questions, bonusQuestions }, c => c.role === 'admin');
+      sendToSet(adminSockets, { type: 'admin:questions', questions, bonusQuestions });
       pushAll();
       break;
     }
@@ -3371,7 +3739,7 @@ function adminAction(action, payload = {}, adminWs = null) {
         bonusQuestions = bank.bonus;
         saveQuestionsToDisk();
         logEvent('admin', `Questions imported from CSV (${questions.length} main, ${bonusQuestions.length} bonus)`);
-        broadcast({ type: 'admin:questions', questions, bonusQuestions }, c => c.role === 'admin');
+        sendToSet(adminSockets, { type: 'admin:questions', questions, bonusQuestions });
         pushAll();
         if (adminWs) adminWs.send(JSON.stringify({ type: 'questions:imported', format: 'csv', mainCount: questions.length, bonusCount: bonusQuestions.length, brandingUpdated: false }));
       } catch (e) {
@@ -3402,7 +3770,7 @@ function adminAction(action, payload = {}, adminWs = null) {
         saveQuestionsToDisk();
         const brandingUpdated = applyPackBranding(parsed);
         logEvent('admin', `Questions imported from JSON (${questions.length} main, ${bonusQuestions.length} bonus)`);
-        broadcast({ type: 'admin:questions', questions, bonusQuestions }, c => c.role === 'admin');
+        sendToSet(adminSockets, { type: 'admin:questions', questions, bonusQuestions });
         pushAll();
         if (adminWs) adminWs.send(JSON.stringify({ type: 'questions:imported', format: 'json', mainCount: questions.length, bonusCount: bonusQuestions.length, brandingUpdated }));
       } catch (e) {
@@ -3472,7 +3840,7 @@ function adminAction(action, payload = {}, adminWs = null) {
           // gives operators a one-click "load nature quiz" experience.
           applyPackBranding(data);
           logEvent('admin', `Loaded sample pack "${pack.title}" (${questions.length} main, ${bonusQuestions.length} bonus)`);
-          broadcast({ type: 'admin:questions', questions, bonusQuestions }, c => c.role === 'admin');
+          sendToSet(adminSockets, { type: 'admin:questions', questions, bonusQuestions });
           pushAll();
           if (adminWs) adminWs.send(JSON.stringify({
             type: 'samples:loaded',
@@ -3504,11 +3872,12 @@ function adminAction(action, payload = {}, adminWs = null) {
         if (!title) throw new Error('a title is needed');
         rec.title = title;
         const file = sessionPath(rec.id);
-        const tmp = `${file}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(rec, null, 2) + '\n', 'utf8');
-        matchDataDirOwner(tmp);
-        fs.renameSync(tmp, file);
-        broadcast({ type: 'sessions:list', sessions: listSessions() }, c => c.role === 'admin');
+        writeFileAtomic(file, JSON.stringify(rec, null, 2) + '\n');
+        try {
+          const st = fs.statSync(file);
+          sessionSummaryCache.set(rec.id, { mtimeMs: st.mtimeMs, size: st.size, summary: sessionSummary(rec) });
+        } catch { sessionSummaryCache.delete(rec.id); }
+        if (adminSockets.size > 0) sendToSet(adminSockets, { type: 'sessions:list', sessions: listSessions() });
       } catch (e) {
         if (adminWs) adminWs.send(JSON.stringify({ type: 'error', scope: 'sessions', error: 'Rename failed: ' + e.message }));
       }
@@ -3519,8 +3888,9 @@ function adminAction(action, payload = {}, adminWs = null) {
         const id = String(payload.sessionId || '');
         if (!SESSION_ID_RE.test(id) || !fs.existsSync(sessionPath(id))) throw new Error('no such session');
         fs.unlinkSync(sessionPath(id));
+        sessionSummaryCache.delete(id);
         logEvent('admin', `Deleted session record ${id}`);
-        broadcast({ type: 'sessions:list', sessions: listSessions() }, c => c.role === 'admin');
+        if (adminSockets.size > 0) sendToSet(adminSockets, { type: 'sessions:list', sessions: listSessions() });
       } catch (e) {
         if (adminWs) adminWs.send(JSON.stringify({ type: 'error', scope: 'sessions', error: 'Delete failed: ' + e.message }));
       }
@@ -3542,7 +3912,7 @@ function adminAction(action, payload = {}, adminWs = null) {
         bonusQuestions = bank.bonus;
         saveQuestionsToDisk();
         logEvent('admin', `Loaded the questions from session "${rec.title}" (${questions.length} main, ${bonusQuestions.length} bonus)`);
-        broadcast({ type: 'admin:questions', questions, bonusQuestions }, c => c.role === 'admin');
+        sendToSet(adminSockets, { type: 'admin:questions', questions, bonusQuestions });
         pushAll();
         broadcastPacks();
         if (adminWs) adminWs.send(JSON.stringify({ type: 'sessions:questions-loaded', session: sessionSummary(rec), mainCount: questions.length, bonusCount: bonusQuestions.length }));
@@ -3592,7 +3962,7 @@ function adminAction(action, payload = {}, adminWs = null) {
         let brandingUpdated = false;
         if (payload.applyBranding) brandingUpdated = applyPackBranding({ title: pack.title, tagline: pack.tagline, category: pack.category });
         logEvent('admin', `Loaded pack "${pack.title}" (${questions.length} main, ${bonusQuestions.length} bonus)${brandingUpdated ? ', quiz title updated' : ''}`);
-        broadcast({ type: 'admin:questions', questions, bonusQuestions }, c => c.role === 'admin');
+        sendToSet(adminSockets, { type: 'admin:questions', questions, bonusQuestions });
         pushAll();
         if (adminWs) adminWs.send(JSON.stringify({ type: 'packs:loaded', pack: packSummary(pack), brandingUpdated, snapshotId: snapshot ? snapshot.id : null }));
         broadcastPacks();
@@ -3624,7 +3994,7 @@ function adminAction(action, payload = {}, adminWs = null) {
         const pack = readPack(String(payload.packId || ''));
         if (!pack) throw new Error('no such pack');
         const now = new Date().toISOString();
-        const copy = { ...pack, id: packIdFor(pack.title), title: `${pack.title} (copy)`.slice(0, PACK_TITLE_MAX), auto: false, savedAt: now, updatedAt: now };
+        const copy = { ...pack, id: packIdFor(pack.title), title: packText(`${pack.title} (copy)`, PACK_TITLE_MAX), auto: false, savedAt: now, updatedAt: now };
         writePack(copy);
         broadcastPacks();
       } catch (e) {
@@ -3654,7 +4024,7 @@ function adminAction(action, payload = {}, adminWs = null) {
       bonusQuestions = [];
       saveQuestionsToDisk();
       logEvent('admin', `Question bank cleared (${had} question${had === 1 ? '' : 's'} removed${snapshot ? ', snapshot kept in the pack library' : ''})`);
-      broadcast({ type: 'admin:questions', questions, bonusQuestions }, c => c.role === 'admin');
+      sendToSet(adminSockets, { type: 'admin:questions', questions, bonusQuestions });
       pushAll();
       if (adminWs) adminWs.send(JSON.stringify({ type: 'questions:cleared', removed: had, snapshotId: snapshot ? snapshot.id : null }));
       broadcastPacks();
@@ -3673,30 +4043,35 @@ function adminAction(action, payload = {}, adminWs = null) {
       bonusQuestions = bank.bonus;
       saveQuestionsToDisk();
       logEvent('admin', `Sample questions loaded (${questions.length} main, ${bonusQuestions.length} bonus)`);
-      broadcast({ type: 'admin:questions', questions, bonusQuestions }, c => c.role === 'admin');
+      sendToSet(adminSockets, { type: 'admin:questions', questions, bonusQuestions });
       pushAll();
       break;
     }
     case 'player:kick': {
       const p = game.players.get(payload.playerId);
       if (!p) return;
+      clearPlayerReconnectTimer(p);
       if (p.ws && p.ws.readyState === 1) {
         try { p.ws.send(JSON.stringify({ type: 'kicked', reason: payload.reason || 'Removed by admin' })); } catch {}
         p.ws.close();
       }
       const name = p.name;
       game.players.delete(p.id);
+      if (game.playersByEmail.get(p.email) === p) game.playersByEmail.delete(p.email);
       game.currentAnswers.delete(p.id);
+      invalidatePresenterHistory();
       logEvent('admin', `Kicked: ${name}`, { playerId: p.id });
-      pushAll();
+      flushDashboardPush();
       break;
     }
     case 'player:set-alive': {
       const p = game.players.get(payload.playerId);
       if (!p) return;
       p.alive = !!payload.alive;
+      invalidatePresenterHistory();
       logEvent('admin', `${p.name} marked ${p.alive ? 'ALIVE' : 'ELIMINATED'} (manual)`, { playerId: p.id });
-      pushAll();
+      pushPlayerState(p);
+      flushDashboardPush();
       break;
     }
     case 'player:set-score': {
@@ -3706,7 +4081,8 @@ function adminAction(action, payload = {}, adminWs = null) {
       if (isNaN(s) || s < 0) return;
       p.answeredScore = s;
       logEvent('admin', `${p.name} score set to ${s}`, { playerId: p.id });
-      pushAll();
+      pushPlayerState(p);
+      flushDashboardPush();
       break;
     }
     case 'player:force-reconnect-window': {
@@ -3715,15 +4091,16 @@ function adminAction(action, payload = {}, adminWs = null) {
       p.disconnectedAt = Date.now();
       scheduleReconnectExpiryPush(p.id);
       logEvent('admin', `Reconnect window extended for ${p.name}`, { playerId: p.id });
-      pushAll();
+      flushDashboardPush();
       break;
     }
     case 'player:clear-disconnect': {
       const p = game.players.get(payload.playerId);
       if (!p) return;
+      clearPlayerReconnectTimer(p);
       p.disconnectedAt = null;
       logEvent('admin', `Disconnect flag cleared for ${p.name}`, { playerId: p.id });
-      pushAll();
+      flushDashboardPush();
       break;
     }
     case 'game:host-action': {
@@ -3778,6 +4155,7 @@ function adminAction(action, payload = {}, adminWs = null) {
         const next = validateBranding({ ...branding, ...incoming }, { tolerant: false });
         saveBranding(next);
         branding = next;
+        refreshBrandingCache();
         logEvent('admin', `Branding updated (company="${branding.companyName}", domain="${branding.companyDomain}", restrict=${branding.restrictDomain}, publicBaseUrl="${branding.publicBaseUrl}")`);
         // Broadcast to every connected client; they re-fetch /branding.json.
         broadcast({ type: 'branding:updated' });
@@ -3804,6 +4182,7 @@ function adminAction(action, payload = {}, adminWs = null) {
         const next = validateBranding({ ...branding, sessionClosed: wantClosed }, { tolerant: false });
         saveBranding(next);
         branding = next;
+        refreshBrandingCache();
         logEvent('admin', wantClosed
           ? `Session closed by admin — new player joins blocked`
           : `Session reopened by admin`);
@@ -3863,16 +4242,12 @@ const SHUTDOWN_COOLDOWN_MS = 30_000;
 wss.on('connection', (ws, req) => {
   const session = sessionFromReq(req);
   ws.role = session ? session.role : null;
-  // Carry the session id so admin actions can be rate-limited per-session
-  // (a compromised cookie can otherwise spam destructive admin actions). The
-  // session id never appears in `getSession()`'s return object, so reach for
-  // the cookie directly here.
-  ws.sessionId = (function(){
-    try {
-      const cookies = parseCookies(req.headers.cookie || '');
-      return unpackCookie(cookies.omegaquiz_sess) || null;
-    } catch { return null; }
-  })();
+  ws.sessionId = session ? session.id : null;
+  // Register role socket sets for O(1) dashboard fan-out. Host sockets stay
+  // in hostSockets by default until they announce present:hello (preserving
+  // legacy harnesses that never send host:hello).
+  if (ws.role === 'admin') adminSockets.add(ws);
+  else if (ws.role === 'host') hostSockets.add(ws);
   // Cache the IP at upgrade time — req.headers / req.socket stay stable for
   // the lifetime of the WS, so we don't need to recompute per message.
   ws.clientIp = getClientIp(req);
@@ -3905,6 +4280,9 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    untrackSocket(ws);
+    if (ws.drainTimer) { clearInterval(ws.drainTimer); ws.drainTimer = null; }
+    ws.heldSnapshots = null;
     if (ws.role !== 'player' || !ws.playerId) return;
     const p = game.players.get(ws.playerId);
     // Only the seat's current connection counts. An older one that closes
@@ -3944,6 +4322,8 @@ function handleWsMessage(ws, raw) {
     // but never received host:state — dashes for the join code, a Start
     // button that never enabled.
     ws.screen = 'host';
+    untrackSocket(ws);
+    hostSockets.add(ws);
     pushHostState();
     return;
   }
@@ -3955,6 +4335,8 @@ function handleWsMessage(ws, raw) {
       return;
     }
     ws.screen = 'present';
+    untrackSocket(ws);
+    presentSockets.add(ws);
     pushPresentState();
     return;
   }
@@ -3966,6 +4348,8 @@ function handleWsMessage(ws, raw) {
       return;
     }
     ws.screen = 'admin';
+    untrackSocket(ws);
+    adminSockets.add(ws);
     const own = ws.sessionId ? getSession(ws.sessionId) : null;
     ws.send(JSON.stringify({ type: 'admin:init', questions, bonusQuestions, eventLog, keys: keysStatus(), session: own ? { role: own.role, expiresAt: own.expiresAt, ttlMs: SESSION_TTL_MS, sliding: true } : null }));
     pushAdminState();
@@ -4043,8 +4427,10 @@ function isPlayerOnline(p) { return !!(p.ws && p.ws.readyState === 1); }
 // second tab on the same phone) it is told why before it is closed, so that
 // tab stops reconnecting instead of taking the seat straight back.
 function seatPlayer(p, ws) {
+  clearPlayerReconnectTimer(p);
   const prev = p.ws;
   if (prev && prev !== ws) {
+    untrackSocket(prev);
     prev.role = null;
     prev.playerId = null;
     if (prev.readyState === 1) {
@@ -4052,6 +4438,7 @@ function seatPlayer(p, ws) {
       try { prev.close(4001, 'Rejoined from another connection'); } catch {}
     }
   }
+  untrackSocket(ws);
   p.ws = ws;
   p.disconnectedAt = null;
   p.lastSeen = Date.now();
@@ -4136,7 +4523,7 @@ function handlePlayerJoin(ws, msg) {
     }
   }
 
-  const existing = [...game.players.values()].find(p => p.email === cleanEmail);
+  const existing = game.playersByEmail.get(cleanEmail);
   if (existing && game.phase === 'lobby') {
     // 3. The same email in the lobby from a phone that lost its saved seat
     //    (another browser, cleared storage) takes the seat over when the
@@ -4169,9 +4556,11 @@ function handlePlayerJoin(ws, msg) {
   const player = {
     id, name: cleanName, email: cleanEmail,
     alive: true, answeredScore: 0, history: [], ws: null, disconnectedAt: null,
+    reconnectTimer: null,
     joinedAt: Date.now(), lastSeen: Date.now()
   };
   game.players.set(id, player);
+  game.playersByEmail.set(cleanEmail, player);
   seatPlayer(player, ws);
   recordNewJoin(ip);
   // Successful join clears any prior rate-limit strikes for this IP.
@@ -4240,6 +4629,7 @@ function isSafeNext(s) {
   return /^\/[A-Za-z0-9_\-./?=&%]*$/.test(s);
 }
 app.get('/auth/login', (req, res) => {
+  const nonce = applyNonceCsp(res);
   const role = req.query.role === 'admin' ? 'admin' : 'host';
   const nextRaw = typeof req.query.next === 'string' ? req.query.next : ('/' + role);
   const safeNext = isSafeNext(nextRaw) ? nextRaw : ('/' + role);
@@ -4288,7 +4678,7 @@ app.get('/auth/login', (req, res) => {
   <button class="submit-btn" type="submit">Sign in</button>
   ${error}
 </form>
-<script nonce="${res.locals.cspNonce || ''}">
+<script nonce="${nonce}">
   // Defensive: trim whitespace/newlines so a stray copy from the terminal still works.
   const tokenEl = document.getElementById('token');
   tokenEl.addEventListener('input', () => {
@@ -4452,18 +4842,18 @@ app.get('/auth/logout', (req, res) => {
 
 // Player join page (public). Served through the nonce helper so the CSP
 // stays tight without `'unsafe-inline'` on script-src.
-app.get('/', (req, res) => serveHtmlWithNonce('index.html', res));
+app.get('/', (req, res) => serveHtmlWithNonce('index.html', req, res));
 
 // Protected pages
 app.get('/host',  requireRole('host', 'admin'), (req, res) => {
-  serveHtmlWithNonce('host.html', res);
+  serveHtmlWithNonce('host.html', req, res, { framable: !!(req.query && req.query.preview === '1') });
 });
 app.get('/admin', requireRole('admin'), (req, res) => {
-  serveHtmlWithNonce('admin.html', res);
+  serveHtmlWithNonce('admin.html', req, res);
 });
 // Presenter view: the facilitator's screen while /host is on the projector.
 app.get('/present', requireRole('host', 'admin'), (req, res) => {
-  serveHtmlWithNonce('present.html', res);
+  serveHtmlWithNonce('present.html', req, res, { framable: !!(req.query && req.query.preview === '1') });
 });
 
 // Health check — PaaS providers (Fly, Render, Railway) poll this to decide
@@ -4494,19 +4884,61 @@ app.get('/health', (req, res) => {
 
 // Public branding info — needed by the unauthenticated player join screen.
 // We do NOT expose any secrets here. companyName / domain / logo are all meant
-// to be public-facing brand assets.
+// to be public-facing brand assets. `?lite=1` omits logoDataUri for screens
+// that never display the logo (player phones, presenter view).
 app.get('/branding.json', (req, res) => {
+  const entry = (req.query && req.query.lite === '1') ? brandingHttpCache.lite : brandingHttpCache.full;
   res.setHeader('Cache-Control', 'no-cache');
-  res.json(branding);
+  res.setHeader('Vary', 'Accept-Encoding');
+  res.setHeader('ETag', entry.etag);
+  if (etagMatches(req.headers['if-none-match'], entry.etag)) {
+    return res.status(304).end();
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  const enc = preferredEncoding(req);
+  if (enc === 'br') { res.setHeader('Content-Encoding', 'br'); return res.send(entry.br); }
+  if (enc === 'gzip') { res.setHeader('Content-Encoding', 'gzip'); return res.send(entry.gzip); }
+  res.send(entry.raw);
+});
+
+// Content-addressed question images decoded once on bank load. Served with
+// immutable caching and a sandboxed CSP so even direct top-level navigation to
+// an uploaded SVG cannot execute script on this origin.
+app.get('/media/q/:hash', (req, res) => {
+  const hash = String(req.params.hash || '');
+  if (!/^[a-f0-9]{32}$/.test(hash)) return res.status(404).type('text/plain').send('Not Found');
+  const entry = questionMediaByHash.get(hash);
+  if (!entry) return res.status(404).type('text/plain').send('Not Found');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox; style-src 'unsafe-inline'; frame-ancestors 'none'");
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  if (entry.gzip) res.setHeader('Vary', 'Accept-Encoding');
+  res.setHeader('ETag', entry.etag);
+  if (etagMatches(req.headers['if-none-match'], entry.etag)) {
+    return res.status(304).end();
+  }
+  res.setHeader('Content-Type', entry.mime);
+  if (entry.gzip && acceptsGzip(req)) {
+    res.setHeader('Content-Encoding', 'gzip');
+    return res.send(entry.gzip);
+  }
+  res.send(entry.raw);
 });
 
 // QR encodes the live join code, so keep it behind host/admin auth.
 // The hosted display has the session cookie and can still load it normally.
+let cachedQr = { url: '', svg: '' };
 app.get('/qr', requireRole('host', 'admin'), async (req, res) => {
   const base = getPublicBaseUrl(req);
   const url = `${base}/?code=${game.joinCode}`;
   try {
-    const svg = await QRCode.toString(url, { type: 'svg', margin: 1, color: { dark: '#f4c430', light: '#020625' } });
+    let svg;
+    if (cachedQr.url === url && cachedQr.svg) {
+      svg = cachedQr.svg;
+    } else {
+      svg = await QRCode.toString(url, { type: 'svg', margin: 1, color: { dark: '#f4c430', light: '#020625' } });
+      cachedQr = { url, svg };
+    }
     // The board reloads this whenever the join code changes; a cached copy
     // would put the old code back on the screen.
     res.set('Cache-Control', 'no-store');
@@ -4703,8 +5135,8 @@ app.post('/admin/data:wipe', requireRole('admin'), (req, res) => {
     return res.status(500).type('text/plain').send('Wipe aborted — could not build XLSX snapshot: ' + e.message);
   }
 
-  // Delete on-disk files. Use unlinkSync wrapped — missing files are fine.
-  for (const p of [CONFIG_PATH, QUESTIONS_PATH]) {
+  // Delete on-disk files (plus any stale tmp files from an interrupted write).
+  for (const p of [CONFIG_PATH, QUESTIONS_PATH, `${CONFIG_PATH}.${process.pid}.tmp`, `${QUESTIONS_PATH}.${process.pid}.tmp`]) {
     try { fs.unlinkSync(p); } catch (e) { /* ENOENT is fine */ }
   }
 
@@ -4714,8 +5146,10 @@ app.post('/admin/data:wipe', requireRole('admin'), (req, res) => {
   persistJoinCode(game.joinCode);
   newJoins.clear();
   branding = brandingFromEnv();    // env-driven defaults; respects CONSENT_TEXT etc.
+  refreshBrandingCache();
   questions = [];
   bonusQuestions = [];
+  refreshQuestionMediaIndex();
 
   // Kick all live player sockets; the dashboard reload (triggered via WS)
   // will pull a fresh state push for the operator.

@@ -576,6 +576,14 @@ let qrShownFor = '';
 let brandPublicBaseUrl = '';
 // Players already shown in the lobby, so only new names pop in.
 let lobbySeen = new Set();
+let lobbyChipsById = new Map();
+let lastLobbyEmptyBank = null;
+let lastHostQuestionSig = '';
+let lastHostLadderSig = '';
+let lastHostSurvivorsSig = '';
+let lastHostQImgSrc = '';
+let hostImgRetryTimer = null;
+let hostImgRetries = 0;
 // The question an open Ask IT pop-up belongs to.
 let askitShownFor = '';
 let prevSurvivors = null;
@@ -611,7 +619,7 @@ function makePrizes(style, count){
 
 async function applyBranding(){
   try {
-    const r = await fetch('/branding.json', { cache: 'no-store' });
+    const r = await fetch('/branding.json', { cache: 'no-cache' });
     if (!r.ok) return;
     const b = await r.json();
     const titleEl = document.getElementById('brandTitle');
@@ -622,6 +630,7 @@ async function applyBranding(){
     // substituted the default. Both are sanitised HTML from the server.
     hostBrandTitle = b.quizTitle || '';
     hostBrandCompany = b.companyName || '';
+    cachedHostBrandLabel = [brandText(hostBrandCompany), brandText(hostBrandTitle)].filter(Boolean).join(' — ') || 'Omega Quiz';
     titleEl.innerHTML = [hostBrandCompany, hostBrandTitle].filter(Boolean).join('<br>') || 'Omega Quiz';
     // Game-stage header: the quiz title (or the company when there is none).
     document.getElementById('stageTitle').innerHTML = hostBrandTitle || hostBrandCompany || 'Omega Quiz';
@@ -893,6 +902,7 @@ const milestones = [4, 9];
 // A11Y / UX: tab title reflects game phase + question for multi-tab operators.
 let hostBrandTitle = 'Omega Quiz';
 let hostBrandCompany = '';
+let cachedHostBrandLabel = 'Omega Quiz';
 // Plain text of a sanitised branding string (entities decoded, tags dropped)
 // for places that take text, not markup: the tab title, alt text.
 function brandText(html) {
@@ -902,8 +912,9 @@ function brandText(html) {
 }
 // "Company — Quiz title", or whichever of the two is set; never empty.
 function hostBrandLabel() {
-  return [brandText(hostBrandCompany), brandText(hostBrandTitle)].filter(Boolean).join(' — ') || 'Omega Quiz';
+  return cachedHostBrandLabel || 'Omega Quiz';
 }
+let lastHostDocTitle = '';
 function updatePageTitle(s) {
   let prefix = '';
   if (!s) prefix = '';
@@ -911,7 +922,8 @@ function updatePageTitle(s) {
   else if (s.phase === 'question') prefix = (s.inBonus ? `Tiebreaker ${(s.bonusIndex||0)+1} — ` : `Q${s.questionIndex+1} of ${s.totalQuestions} (${s.aliveCount} alive) — `);
   else if (s.phase === 'reveal')   prefix = (s.inBonus ? `Tiebreaker reveal — ` : `Reveal Q${s.questionIndex+1} — `);
   else if (s.phase === 'end')      prefix = 'Game over — ';
-  document.title = prefix + hostBrandLabel() + ' (Host)';
+  const nextTitle = prefix + hostBrandLabel() + ' (Host)';
+  if (nextTitle !== lastHostDocTitle) { lastHostDocTitle = nextTitle; document.title = nextTitle; }
 }
 
 // Track previous phase so we can emit "phase-entered" sfx on the host
@@ -969,10 +981,13 @@ function render(){
   const newQuestion = state.phase === 'question' && questionKey !== lastQuestionKey;
   if (state.phase === 'question') lastQuestionKey = questionKey;
   if (newQuestion && presentationDramatic && prevPhase !== null) sfx('suspense');
+  const prevRenderedPhase = prevPhase;
   prevPhase = state.phase;
 
   // Lobby
   if (state.phase === 'lobby'){
+    const enteringLobby = prevRenderedPhase !== 'lobby';
+    lastHostQuestionSig = '';
     document.getElementById('lobbyScreen').classList.add('active');
     document.getElementById('endScreen').classList.remove('active');
     document.getElementById('gameStage').style.display = 'none';
@@ -991,15 +1006,33 @@ function render(){
     }
     document.getElementById('lobbyCount').textContent = state.playerCount;
     const chips = document.getElementById('lobbyPlayers');
-    chips.innerHTML = '';
-    [...state.players].reverse().forEach(p => {
-      const div = document.createElement('div');
-      div.className = 'lobby-player-chip' + (lobbySeen.has(p.id) ? '' : ' new');
-      div.textContent = p.name;
-      chips.appendChild(div);
-    });
-    lobbySeen = new Set(state.players.map(p => p.id));
-    markLobbyOverflow();
+    const currentIds = new Set(state.players.map(p => p.id));
+    let lobbyMutated = enteringLobby;
+    for (const [id, el] of lobbyChipsById) {
+      if (!currentIds.has(id)) { el.remove(); lobbyChipsById.delete(id); lobbyMutated = true; }
+    }
+    const frag = document.createDocumentFragment();
+    let anyAdded = false;
+    for (let i = state.players.length - 1; i >= 0; i--) {
+      const p = state.players[i];
+      const existing = lobbyChipsById.get(p.id);
+      if (existing) {
+        if (existing.textContent !== p.name) { existing.textContent = p.name; lobbyMutated = true; }
+      } else {
+        const div = document.createElement('div');
+        div.className = 'lobby-player-chip' + (lobbySeen.has(p.id) ? '' : ' new');
+        div.textContent = p.name;
+        lobbyChipsById.set(p.id, div);
+        frag.appendChild(div);
+        anyAdded = true;
+        lobbyMutated = true;
+      }
+    }
+    if (anyAdded) chips.prepend(frag);
+    lobbySeen = currentIds;
+    const emptyBank = state.totalQuestions === 0;
+    if (emptyBank !== lastLobbyEmptyBank) { lastLobbyEmptyBank = emptyBank; lobbyMutated = true; }
+    if (lobbyMutated) markLobbyOverflow();
     // Empty-bank guard — show a clear hint instead of letting the host hit a
     // dead-end Start button. The server also rejects start-game when empty.
     const startBtn = document.getElementById('startBtn');
@@ -1060,82 +1093,111 @@ function render(){
     ? `${state.answeredCount} / ${state.aliveCount} answered`
     : (!tallied ? 'Question skipped' : knockedOut ? `${knockedOut} knocked out` : 'Nobody knocked out');
 
-  // Question + answers
+  // Question + answers — only rebuild DOM and re-run fitQuestion() when the
+  // displayed question, phase, eliminated options, reveal tally, or lesson
+  // actually changed (not on every incoming answer-count tick).
+  let needsFit = false;
   if (state.currentQuestion){
-    document.getElementById('questionText').innerHTML = state.currentQuestion.q;
-    const qImg = document.getElementById('questionImage');
-    if (state.currentQuestion.image) {
-      qImg.src = state.currentQuestion.image;
-      qImg.alt = state.currentQuestion.imageAlt || ('Image for question ' + (state.questionIndex + 1));
-      qImg.style.display = 'block';
-    } else {
-      qImg.removeAttribute('src'); qImg.alt = ''; qImg.style.display = 'none';
-    }
-    const grid = document.getElementById('answersGrid');
-    grid.innerHTML = '';
-    const letters = ['A','B','C','D'];
     const tally = state.audienceTally;
-    state.currentQuestion.options.forEach((opt, i) => {
-      const div = document.createElement('div');
-      div.className = 'answer';
-      if (state.eliminatedOptions.includes(i)) div.classList.add('eliminated');
-      if (state.phase === 'reveal' && state.revealedCorrect === i) div.classList.add('correct');
-      let html = `<div style="flex:1;display:flex;flex-direction:column;width:100%">
-        <div style="display:flex;align-items:center;gap:14px"><span class="letter">${letters[i]}:</span><span>${opt}</span></div>`;
-      if (state.phase === 'reveal' && tally && (tally.aliveTotal + tally.elimTotal) > 0) {
-        const aPct = tally.aliveTotal ? Math.round((tally.aliveBars[i] / tally.aliveTotal) * 100) : 0;
-        const ePct = tally.elimTotal ? Math.round((tally.elimBars[i] / tally.elimTotal) * 100) : 0;
-        html += `<div class="audience-row"><span class="grp-label alive">Alive</span><div class="bar-bg"><div class="bar alive" style="width:${aPct}%"></div></div><span class="pct ${aPct===0?'zero':''}">${aPct}%</span></div>`;
-        if (tally.elimTotal > 0) {
-          html += `<div class="audience-row"><span class="grp-label elim">Out</span><div class="bar-bg"><div class="bar elim" style="width:${ePct}%"></div></div><span class="pct ${ePct===0?'zero':''}">${ePct}%</span></div>`;
+    const tallySig = (state.phase === 'reveal' && tally)
+      ? `${tally.aliveTotal}:${tally.elimTotal}:${tally.aliveBars.join(',')}:${tally.elimBars.join(',')}`
+      : '';
+    const nextImg = state.currentQuestion.image || '';
+    const qSig = `${questionKey}|${state.phase}|${state.eliminatedOptions.join(',')}|${state.revealedCorrect}|${tallySig}|${state.currentQuestion.q}|${(state.currentQuestion.options || []).join('\u0001')}|${state.currentQuestion.imageAlt || ''}|${state.currentQuestion.lesson || ''}`;
+    if (PREVIEW || qSig !== lastHostQuestionSig || nextImg !== lastHostQImgSrc) {
+      lastHostQuestionSig = qSig;
+      needsFit = true;
+      document.getElementById('questionText').innerHTML = state.currentQuestion.q;
+      const qImg = document.getElementById('questionImage');
+      if (nextImg) {
+        if (lastHostQImgSrc !== nextImg) {
+          clearTimeout(hostImgRetryTimer); hostImgRetries = 0;
+          lastHostQImgSrc = nextImg;
+          qImg.src = nextImg;
         }
+        qImg.alt = state.currentQuestion.imageAlt || ('Image for question ' + (state.questionIndex + 1));
+        qImg.style.display = 'block';
+      } else {
+        if (lastHostQImgSrc !== '') { clearTimeout(hostImgRetryTimer); hostImgRetries = 0; lastHostQImgSrc = ''; qImg.removeAttribute('src'); }
+        qImg.alt = ''; qImg.style.display = 'none';
       }
-      html += `</div>`;
-      div.innerHTML = html;
-      grid.appendChild(div);
-    });
-    // The lesson (sanitised HTML, like the question) goes up with the answer.
-    const lesson = state.phase === 'reveal' ? (state.currentQuestion.lesson || '') : '';
-    if (lesson) document.getElementById('lessonText').innerHTML = lesson;
-    document.getElementById('lessonBox').hidden = !lesson;
-    document.getElementById('gameStage').classList.toggle('revealing', !!lesson);
-    if (newQuestion && presentationDramatic && !REDUCED_MOTION) {
-      const box = document.querySelector('.question-box');
-      box.classList.remove('enter'); void box.offsetWidth; box.classList.add('enter');
-      [...grid.children].forEach((el, i) => {
-        el.style.setProperty('--i', i);
-        el.classList.add('enter');
-        sfx('tick', 0.35 + i * 0.22);
+      const grid = document.getElementById('answersGrid');
+      const frag = document.createDocumentFragment();
+      const letters = ['A','B','C','D'];
+      state.currentQuestion.options.forEach((opt, i) => {
+        const div = document.createElement('div');
+        div.className = 'answer';
+        if (state.eliminatedOptions.includes(i)) div.classList.add('eliminated');
+        if (state.phase === 'reveal' && state.revealedCorrect === i) div.classList.add('correct');
+        let html = `<div style="flex:1;display:flex;flex-direction:column;width:100%">
+          <div style="display:flex;align-items:center;gap:14px"><span class="letter">${letters[i]}:</span><span>${opt}</span></div>`;
+        if (state.phase === 'reveal' && tally && (tally.aliveTotal + tally.elimTotal) > 0) {
+          const aPct = tally.aliveTotal ? Math.round((tally.aliveBars[i] / tally.aliveTotal) * 100) : 0;
+          const ePct = tally.elimTotal ? Math.round((tally.elimBars[i] / tally.elimTotal) * 100) : 0;
+          html += `<div class="audience-row"><span class="grp-label alive">Alive</span><div class="bar-bg"><div class="bar alive" style="width:${aPct}%"></div></div><span class="pct ${aPct===0?'zero':''}">${aPct}%</span></div>`;
+          if (tally.elimTotal > 0) {
+            html += `<div class="audience-row"><span class="grp-label elim">Out</span><div class="bar-bg"><div class="bar elim" style="width:${ePct}%"></div></div><span class="pct ${ePct===0?'zero':''}">${ePct}%</span></div>`;
+          }
+        }
+        html += `</div>`;
+        div.innerHTML = html;
+        frag.appendChild(div);
       });
+      grid.innerHTML = '';
+      grid.appendChild(frag);
+      // The lesson (sanitised HTML, like the question) goes up with the answer.
+      const lesson = state.phase === 'reveal' ? (state.currentQuestion.lesson || '') : '';
+      if (lesson) document.getElementById('lessonText').innerHTML = lesson;
+      document.getElementById('lessonBox').hidden = !lesson;
+      document.getElementById('gameStage').classList.toggle('revealing', !!lesson);
+      if (newQuestion && presentationDramatic && !REDUCED_MOTION) {
+        const box = document.querySelector('.question-box');
+        box.classList.remove('enter'); void box.offsetWidth; box.classList.add('enter');
+        [...grid.children].forEach((el, i) => {
+          el.style.setProperty('--i', i);
+          el.classList.add('enter');
+          sfx('tick', 0.35 + i * 0.22);
+        });
+      }
     }
   }
 
   // Top survivors panel (only show when field is narrowed — ≤ 5 alive after Q3+)
-  const survList = document.getElementById('survivorsList');
-  survList.innerHTML = '';
-  if (state.aliveCount > 0 && state.aliveCount <= 5){
-    // Unnumbered: everyone still in has (normally) the same score, and a
-    // "#1, #2" would rank them by the alphabet.
-    state.topSurvivors.forEach(p => {
+  const survSig = state.aliveCount > 0 && state.aliveCount <= 5
+    ? state.topSurvivors.map(p => `${p.name}:${p.score}`).join('|')
+    : String(state.aliveCount);
+  if (survSig !== lastHostSurvivorsSig) {
+    lastHostSurvivorsSig = survSig;
+    const survList = document.getElementById('survivorsList');
+    const frag = document.createDocumentFragment();
+    if (state.aliveCount > 0 && state.aliveCount <= 5){
+      state.topSurvivors.forEach(p => {
+        const li = document.createElement('li');
+        li.className = 'top';
+        li.innerHTML = `<span>${escapeHtml(p.name)}</span><span class="score">${pts(p.score)}</span>`;
+        frag.appendChild(li);
+      });
+    } else if (state.aliveCount > 5){
       const li = document.createElement('li');
-      li.className = 'top';
-      li.innerHTML = `<span>${escapeHtml(p.name)}</span><span class="score">${pts(p.score)}</span>`;
-      survList.appendChild(li);
-    });
-  } else if (state.aliveCount > 5){
-    const li = document.createElement('li');
-    li.className = 'empty';
-    li.textContent = `${state.aliveCount} still in the running — names revealed in final 5`;
-    survList.appendChild(li);
-  } else {
-    const li = document.createElement('li');
-    li.className = 'empty';
-    li.textContent = 'No survivors';
-    survList.appendChild(li);
+      li.className = 'empty';
+      li.textContent = `${state.aliveCount} still in the running — names revealed in final 5`;
+      frag.appendChild(li);
+    } else {
+      const li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = 'No survivors';
+      frag.appendChild(li);
+    }
+    survList.innerHTML = '';
+    survList.appendChild(frag);
   }
 
   // Ladder
-  renderLadder();
+  const ladderSig = `${levelStyle}|${prizes.length}|${state.inBonus}|${state.questionIndex}`;
+  if (ladderSig !== lastHostLadderSig) {
+    lastHostLadderSig = ladderSig;
+    renderLadder();
+  }
 
   // Game Control panel — visible during question/reveal, hidden in lobby/end.
   const ctlPanel = document.getElementById('controlPanel');
@@ -1184,9 +1246,27 @@ function render(){
     lp.classList.remove('active');
   }
 
-  fitQuestion();
+  if (needsFit) fitQuestion();
 }
 window.addEventListener('resize', () => { if (state && (state.phase === 'question' || state.phase === 'reveal')) fitQuestion(); });
+document.getElementById('questionImage').addEventListener('load', () => { hostImgRetries = 0; if (state && (state.phase === 'question' || state.phase === 'reveal')) { fitQuestion(); reportFit(); } });
+document.getElementById('questionImage').addEventListener('error', () => {
+  const img = document.getElementById('questionImage');
+  const src = lastHostQImgSrc;
+  if (!src || !src.startsWith('/media/q/')) return;
+  if (hostImgRetries < 2) {
+    const delay = hostImgRetries === 0 ? 1000 : 3000;
+    hostImgRetries++;
+    clearTimeout(hostImgRetryTimer);
+    hostImgRetryTimer = setTimeout(() => {
+      if (lastHostQImgSrc !== src) return;
+      img.src = src + '?r=' + hostImgRetries;
+    }, delay);
+  } else {
+    img.style.display = 'none';
+    if (state && (state.phase === 'question' || state.phase === 'reveal')) { fitQuestion(); reportFit(); }
+  }
+});
 
 function renderLadder(){
   const ladder = document.getElementById('ladder');
@@ -1252,21 +1332,33 @@ function renderVoteBars(counts){
 // state lets a laptop with a wrong clock still count down correctly.
 let timerOffset = 0;
 let timerLastTick = null;
+let timerLastRenderKey = '';
+const _timerPanelEl = document.getElementById('timerPanel');
+const _timerRingEl = document.getElementById('timerRing');
+const _timerNumEl = document.getElementById('timerNum');
+const _timerLabelEl = document.getElementById('timerLabel');
 function renderTimer(){
-  const panel = document.getElementById('timerPanel');
   const t = state && state.phase === 'question' ? state.timer : null;
-  if (!t) { panel.hidden = true; timerLastTick = null; return; }
-  panel.hidden = false;
+  if (!t) {
+    if (!_timerPanelEl.hidden) _timerPanelEl.hidden = true;
+    timerLastTick = null;
+    timerLastRenderKey = '';
+    return;
+  }
+  if (_timerPanelEl.hidden) _timerPanelEl.hidden = false;
   const total = t.seconds * 1000;
   const remaining = t.locked ? 0 : Math.max(0, t.deadlineAt - (Date.now() + timerOffset));
   const secs = Math.ceil(remaining / 1000);
-  const ring = document.getElementById('timerRing');
-  ring.style.strokeDashoffset = String(276.5 * (1 - (total ? remaining / total : 0)));
   const locked = t.locked || remaining === 0;
-  panel.classList.toggle('locked', locked);
-  panel.classList.toggle('urgent', !locked && secs <= 5);
-  document.getElementById('timerNum').textContent = locked ? "Time's up" : String(secs);
-  document.getElementById('timerLabel').textContent = locked ? 'answers locked' : (secs === 1 ? 'second left' : 'seconds left');
+  const dash = (276.5 * (1 - (total ? remaining / total : 0))).toFixed(1);
+  const key = `${locked}|${secs}|${dash}`;
+  if (key === timerLastRenderKey) return;
+  timerLastRenderKey = key;
+  _timerRingEl.style.strokeDashoffset = dash;
+  _timerPanelEl.classList.toggle('locked', locked);
+  _timerPanelEl.classList.toggle('urgent', !locked && secs <= 5);
+  _timerNumEl.textContent = locked ? "Time's up" : String(secs);
+  _timerLabelEl.textContent = locked ? 'answers locked' : (secs === 1 ? 'second left' : 'seconds left');
   // Dramatic mode ticks through the last five seconds.
   if (!locked && secs <= 5 && secs !== timerLastTick && presentationDramatic) sfx('tick');
   timerLastTick = secs;
