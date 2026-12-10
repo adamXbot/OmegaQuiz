@@ -98,9 +98,9 @@ input[aria-invalid="true"]{border-color:var(--red);box-shadow:0 0 12px rgba(196,
 /* Question timer: a slim bar that empties while answers are open. */
 .timer-bar{position:relative;height:22px;border-radius:11px;background:rgba(0,0,0,.35);overflow:hidden;margin:0 0 10px;border:1px solid rgba(244,196,48,.3)}
 .timer-bar[hidden]{display:none}
-.timer-fill{position:absolute;inset:0;width:100%;background:linear-gradient(90deg,var(--gold-dim),var(--gold));transition:width .2s linear}
+.timer-fill{position:absolute;inset:0;width:100%;background:linear-gradient(90deg,var(--gold-dim),var(--gold));transform-origin:left center;transition:transform .2s linear;will-change:transform}
 .timer-bar.urgent .timer-fill{background:var(--red)}
-.timer-bar.locked .timer-fill{width:100%;background:rgba(196,30,58,.55)}
+.timer-bar.locked .timer-fill{transform:scaleX(1);background:rgba(196,30,58,.55)}
 .timer-text{position:relative;display:block;text-align:center;font-size:12px;line-height:22px;color:#fff;letter-spacing:.08em;text-shadow:0 1px 2px #000;font-variant-numeric:tabular-nums}
 .status-banner{
   text-align:center;padding:10px;border-radius:10px;margin-bottom:14px;
@@ -128,7 +128,7 @@ input[aria-invalid="true"]{border-color:var(--red);box-shadow:0 0 12px rgba(196,
   border:2px solid var(--gold);border-radius:12px;
   color:var(--white);text-align:left;font-family:'Georgia',serif;font-size:15px;
   cursor:pointer;display:flex;align-items:center;gap:12px;
-  transition:all .15s;line-height:1.4;
+  transition:transform .15s,border-color .15s,background .15s,opacity .15s,color .15s,box-shadow .15s;line-height:1.4;
 }
 .answer-btn .letter{color:var(--gold);font-weight:bold;min-width:22px}
 .answer-btn:active:not(:disabled){transform:scale(.98)}
@@ -177,7 +177,7 @@ html.dramatic .answer-btn.enter{animation:aEnter .45s cubic-bezier(.2,.8,.2,1) b
   text-transform:uppercase;border:2px solid #4ade80;border-radius:10px;
   cursor:pointer;font-family:'Georgia',serif;
   box-shadow:0 0 20px rgba(34,197,94,.45);
-  transition:all .15s;
+  transition:transform .15s,border-color .15s,opacity .15s,color .15s,box-shadow .15s;
 }
 .lock-in-btn:active{transform:scale(.98)}
 .lock-in-btn:disabled{
@@ -387,24 +387,60 @@ let lobbyNotice = '';             // set by game:lobby-return, shown in the lobb
 // Question timer: the server owns the deadline (myState.timer); serverNow
 // corrects for this phone's clock.
 let timerOffset = 0;
+let lastPlayerTimerKey = '';
+const _pTimerBar = document.getElementById('timerBar');
+const _pTimerFill = document.getElementById('timerFill');
+const _pTimerText = document.getElementById('timerText');
 function timerLocked(s){ return !!(s && s.timer && (s.timer.locked || s.timer.deadlineAt - (Date.now() + timerOffset) <= 0)); }
 function renderTimer(){
-  const bar = document.getElementById('timerBar');
   const s = myState;
   const t = s && s.phase === 'question' && s.question ? s.timer : null;
-  if (!t) { bar.hidden = true; return; }
-  bar.hidden = false;
+  if (!t) {
+    if (!_pTimerBar.hidden) _pTimerBar.hidden = true;
+    lastPlayerTimerKey = '';
+    return;
+  }
+  if (_pTimerBar.hidden) _pTimerBar.hidden = false;
   const total = t.seconds * 1000;
   const remaining = t.locked ? 0 : Math.max(0, t.deadlineAt - (Date.now() + timerOffset));
   const secs = Math.ceil(remaining / 1000);
   const locked = t.locked || remaining === 0;
-  document.getElementById('timerFill').style.width = locked ? '100%' : (total ? (remaining / total * 100) : 0) + '%';
-  bar.classList.toggle('locked', locked);
-  bar.classList.toggle('urgent', !locked && secs <= 5);
-  document.getElementById('timerText').textContent = locked ? "Time's up" : `${secs}s`;
+  const ratio = locked ? 1 : (total ? Math.max(0, Math.min(1, remaining / total)) : 0);
+  const ratioStr = ratio.toFixed(3);
+  const key = `${locked}|${secs}|${ratioStr}`;
+  if (key === lastPlayerTimerKey) return;
+  lastPlayerTimerKey = key;
+  _pTimerFill.style.transform = `scaleX(${ratioStr})`;
+  _pTimerBar.classList.toggle('locked', locked);
+  _pTimerBar.classList.toggle('urgent', !locked && secs <= 5);
+  _pTimerText.textContent = locked ? "Time's up" : `${secs}s`;
 }
 setInterval(renderTimer, 200);
 let lastQuestionIndex = -1;       // resets pendingAnswer between questions
+let lastPlayerQImgSrc = '';
+let playerImgRetryTimer = null;
+let playerImgRetries = 0;
+(function wirePlayerImgRetry(){
+  const img = document.getElementById('qImage');
+  img.addEventListener('load', () => { playerImgRetries = 0; });
+  img.addEventListener('error', () => {
+    const src = lastPlayerQImgSrc;
+    if (!src || !src.startsWith('/media/q/')) return;
+    if (playerImgRetries < 2) {
+      const delay = playerImgRetries === 0 ? 1000 : 3000;
+      playerImgRetries++;
+      clearTimeout(playerImgRetryTimer);
+      playerImgRetryTimer = setTimeout(() => {
+        if (lastPlayerQImgSrc !== src) return;
+        img.src = src + '?r=' + playerImgRetries;
+      }, delay);
+    } else {
+      img.style.display = 'none';
+    }
+  });
+})();
+let cachedBrandLabel = 'Omega Quiz';
+let lastPlayerDocTitle = '';
 let answerLockMode = 'quick';     // 'quick' = tap-to-commit, 'confirm' = tap-then-lock
 let eliminatedCanAnswer = false;  // toggle: let eliminated players keep tapping (no scoring)
 let reviewData = null;            // populated when server pushes review at game end
@@ -436,7 +472,7 @@ function applyTheme(theme){
 let showSoundToggle = true; // Admin → Branding → Speaker button on phones (dramatic mode)
 async function applyBranding(){
   try {
-    const r = await fetch('/branding.json', { cache: 'no-store' });
+    const r = await fetch('/branding.json?lite=1', { cache: 'no-cache' });
     if (!r.ok) return;
     const b = await r.json();
     const titleEl = document.getElementById('brandTitle');
@@ -448,6 +484,7 @@ async function applyBranding(){
     // only), so they are safe to render as markup.
     brandingQuizTitle = b.quizTitle || '';
     brandingCompanyName = b.companyName || '';
+    cachedBrandLabel = [brandText(brandingCompanyName), brandText(brandingQuizTitle)].filter(Boolean).join(' — ') || 'Omega Quiz';
     if (brandingCompanyName) {
       titleEl.innerHTML = brandingCompanyName;
       subEl.innerHTML = b.tagline || brandingQuizTitle;
@@ -578,6 +615,10 @@ function connect(){
       }
     } else if (msg.type === 'player:state'){
       myState = msg.state;
+      if (myState && myState.timer && Number.isFinite(myState.timer.serverNow)) {
+        timerOffset = myState.timer.serverNow - Date.now();
+      }
+      renderTimer();
       clearShutdownBanner();
       applySessionClosedView();
       render();
@@ -941,7 +982,7 @@ function brandText(html) {
   return d.textContent || '';
 }
 function brandLabel() {
-  return [brandText(brandingCompanyName), brandText(brandingQuizTitle)].filter(Boolean).join(' — ') || 'Omega Quiz';
+  return cachedBrandLabel || 'Omega Quiz';
 }
 function updatePageTitle(s) {
   let prefix = '';
@@ -950,7 +991,8 @@ function updatePageTitle(s) {
   else if (s.phase === 'question') prefix = (s.inBonus ? `Tiebreaker ${(s.bonusIndex||0)+1} — ` : `Q${s.questionIndex+1} of ${s.totalQuestions} — `);
   else if (s.phase === 'reveal')   prefix = (s.inBonus ? 'Reveal — ' : `Reveal Q${s.questionIndex+1} — `);
   else if (s.phase === 'end')      prefix = (s.you && s.you.alive ? 'Finalist — ' : 'Game over — ');
-  document.title = prefix + brandLabel();
+  const nextTitle = prefix + brandLabel();
+  if (nextTitle !== lastPlayerDocTitle) { lastPlayerDocTitle = nextTitle; document.title = nextTitle; }
 }
 
 function render(){
@@ -1061,17 +1103,68 @@ function render(){
     }
     document.getElementById('qText').innerHTML = s.question.q;
     const qImg = document.getElementById('qImage');
-    if (s.question.image) {
-      qImg.src = s.question.image;
+    const nextImg = s.question.image || '';
+    if (nextImg) {
+      if (lastPlayerQImgSrc !== nextImg) {
+        clearTimeout(playerImgRetryTimer); playerImgRetries = 0;
+        lastPlayerQImgSrc = nextImg; qImg.src = nextImg;
+      }
       qImg.alt = s.question.imageAlt || ('Image for question ' + (s.questionIndex + 1));
       qImg.style.display = 'block';
     } else {
-      qImg.removeAttribute('src'); qImg.alt = ''; qImg.style.display = 'none';
+      if (lastPlayerQImgSrc !== '') { clearTimeout(playerImgRetryTimer); playerImgRetries = 0; lastPlayerQImgSrc = ''; qImg.removeAttribute('src'); }
+      qImg.alt = ''; qImg.style.display = 'none';
     }
     const stack = document.getElementById('answersStack');
-    stack.innerHTML = '';
+    const frag = document.createDocumentFragment();
     const letters = ['A','B','C','D'];
     const tally = s.question.audienceTally;
+    const updateLockInBtn = () => {
+      const lockBtn = document.getElementById('lockInBtn');
+      const canAnswerNow = s.you.alive || eliminatedCanAnswer;
+      if (answerLockMode === 'confirm' && s.phase === 'question' && canAnswerNow && !s.you.answered && !timerLocked(s)) {
+        lockBtn.style.display = 'block';
+        lockBtn.disabled = pendingAnswer === null;
+        lockBtn.textContent = pendingAnswer === null
+          ? 'Pick an answer first'
+          // Plain text: options are sanitised HTML ("It&#39;s…", <em>) and the
+          // button shows text.
+          : `Lock In ${letters[pendingAnswer]}: ${truncate(brandText(s.question.options[pendingAnswer]), 30)}`;
+        lockBtn.onclick = () => {
+          if (pendingAnswer === null) return;
+          sfx('lock');
+          ws.send(JSON.stringify({ type: 'player:answer', answerIndex: pendingAnswer }));
+          pendingAnswer = null;  // server will report answered=true; UI flips on next state push
+        };
+      } else {
+        lockBtn.style.display = 'none';
+      }
+    };
+    const updateConfirmPendingInPlace = () => {
+      const btns = stack.children;
+      for (let j = 0; j < btns.length; j++) {
+        if (s.question.eliminatedOptions.includes(j)) continue;
+        const b = btns[j];
+        const isPend = pendingAnswer === j;
+        b.classList.toggle('selected', isPend);
+        b.classList.toggle('pending', isPend);
+        b.setAttribute('aria-pressed', isPend ? 'true' : 'false');
+        const plainOpt = b.dataset.plainOpt || '';
+        const stText = isPend ? 'your answer, not locked in yet' : '';
+        b.setAttribute('aria-label', letters[j] + ': ' + plainOpt + (stText ? ' — ' + stText : ''));
+        const top = b.querySelector('.answer-top');
+        if (top) {
+          let tag = top.querySelector('.state-tag');
+          if (isPend) {
+            if (!tag) { tag = document.createElement('span'); tag.className = 'state-tag'; top.appendChild(tag); }
+            tag.textContent = 'Selected';
+          } else if (tag) {
+            tag.remove();
+          }
+        }
+      }
+      updateLockInBtn();
+    };
     s.question.options.forEach((opt, i) => {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -1089,6 +1182,7 @@ function render(){
       // Name = letter + plain option text; the body is aria-hidden so the
       // markup inside is not read twice.
       const plainOpt = String(opt || '').replace(/<[^>]+>/g, '').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+      btn.dataset.plainOpt = plainOpt;
       let stateText = '';   // spoken
       let stateTag  = '';   // shown
       if (eliminated) { btn.classList.add('eliminated'); stateText = 'removed by 50/50'; stateTag = 'Removed'; }
@@ -1144,17 +1238,20 @@ function render(){
         if (!s.you.alive && !eliminatedCanAnswer) return;
         if (s.you.answered && answerLockMode === 'confirm') return;
         if (s.question.eliminatedOptions.includes(i)) return;
+        if (timerLocked(s)) return;
         sfx('tap');
         if (answerLockMode === 'confirm') {
-          // Stage the choice locally — committed only when "Lock In" is tapped.
+          // Stage the choice locally in-place without rebuilding DOM or image.
           pendingAnswer = i;
-          render();
+          updateConfirmPendingInPlace();
         } else {
           ws.send(JSON.stringify({ type: 'player:answer', answerIndex: i }));
         }
       };
-      stack.appendChild(btn);
+      frag.appendChild(btn);
     });
+    stack.innerHTML = '';
+    stack.appendChild(frag);
     if (enterAnimationPending) {
       enterAnimationPending = false;
       if (!REDUCED_MOTION) {
@@ -1166,25 +1263,7 @@ function render(){
 
     // Lock-In button only relevant in confirm mode, before the answer locks,
     // and only while you can still answer (alive, or eliminated + engagement on).
-    const lockBtn = document.getElementById('lockInBtn');
-    const canAnswerNow = s.you.alive || eliminatedCanAnswer;
-    if (answerLockMode === 'confirm' && s.phase === 'question' && canAnswerNow && !s.you.answered && !timerLocked(s)) {
-      lockBtn.style.display = 'block';
-      lockBtn.disabled = pendingAnswer === null;
-      lockBtn.textContent = pendingAnswer === null
-        ? 'Pick an answer first'
-        // Plain text: options are sanitised HTML ("It&#39;s…", <em>) and the
-        // button shows text.
-        : `Lock In ${letters[pendingAnswer]}: ${truncate(brandText(s.question.options[pendingAnswer]), 30)}`;
-      lockBtn.onclick = () => {
-        if (pendingAnswer === null) return;
-        sfx('lock');
-        ws.send(JSON.stringify({ type: 'player:answer', answerIndex: pendingAnswer }));
-        pendingAnswer = null;  // server will report answered=true; UI flips on next state push
-      };
-    } else {
-      lockBtn.style.display = 'none';
-    }
+    updateLockInBtn();
   }
 
   // The "why" arrives with the reveal (the server sends the lesson only then).

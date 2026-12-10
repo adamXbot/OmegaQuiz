@@ -2890,16 +2890,42 @@ async function dataWipeTests() {
     ok(/wipe data/i.test(r.body), 'error message mentions the expected literal');
   }
 
-  // 3. Authenticated and confirmed → 200 with xlsx body + files deleted.
+  // 3. Authenticated and confirmed → 200 with xlsx body + files deleted + media index cleared.
   {
-    // Seed a config file so we can assert it gets removed.
+    // Seed a config file, a question image, and a stale tmp file so we can assert wipe cleans all of them.
     const fs = require('fs');
-    const path = require('path');
     fs.writeFileSync(CONFIG_PATH, JSON.stringify({ companyName: 'WipeTest', theme: { ...DEFAULT_THEME } }), 'utf8');
     const beforeCfg = fs.existsSync(CONFIG_PATH);
     ok(beforeCfg, 'pre-wipe: config.json exists on disk');
 
     const a = await loginAs('admin', process.env.ADMIN_TOKEN);
+    const h = await loginAs('host', process.env.HOST_TOKEN);
+    const aws = await openWs({ cookie: a.cookie });
+    const hws = await openWs({ cookie: h.cookie });
+    aws.send(JSON.stringify({ type: 'admin:hello' }));
+    await waitMessage(aws, m => m.type === 'admin:init');
+    hws.send(JSON.stringify({ type: 'host:hello' }));
+    await waitMessage(hws, m => m.type === 'host:state');
+
+    const wipePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    aws.send(JSON.stringify({
+      type: 'admin:action',
+      action: 'questions:update',
+      payload: { main: [{ q: 'Wipe media check', options: ['A', 'B', 'C', 'D'], correct: 0, lesson: 'L', image: wipePng }], bonus: [] }
+    }));
+    await waitMessage(aws, m => m.type === 'admin:questions');
+    aws.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'start-game', force: true } }));
+    const hostQ = await waitMessage(hws, m => m.type === 'host:state' && m.state.phase === 'question');
+    const wipeMediaUrl = hostQ.state.currentQuestion && hostQ.state.currentQuestion.image;
+    aws.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'return-to-lobby' } }));
+    await waitMessage(aws, m => m.type === 'admin:state' && m.state.phase === 'lobby');
+    try { hws.close(); aws.close(); } catch {}
+
+    const preMedia = await request('GET', wipeMediaUrl);
+    ok(preMedia.status === 200, 'pre-wipe: /media/q/:hash serves uploaded question image');
+    const staleTmp = QUESTIONS_PATH + '.' + process.pid + '.tmp';
+    fs.writeFileSync(staleTmp, 'stale-tmp', 'utf8');
+
     const r = await request('POST', '/admin/data:wipe', {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', cookie: a.cookie },
       body: 'confirm=WIPE+DATA'
@@ -2908,8 +2934,11 @@ async function dataWipeTests() {
     ok(/openxmlformats/.test(String(r.headers['content-type'] || '')), 'response content-type is xlsx');
     ok(r.buffer && r.buffer.slice(0, 2).toString() === 'PK', 'body is a ZIP (xlsx) magic header');
 
-    // Files removed (config.json + questions.json should both be gone).
+    // Files removed (config.json, questions.json, stale tmp) and old /media/q/:hash returns 404.
     ok(!fs.existsSync(CONFIG_PATH), 'config.json removed by wipe');
+    ok(!fs.existsSync(staleTmp), 'stale questions.json.<pid>.tmp removed by wipe');
+    const postMedia = await request('GET', wipeMediaUrl);
+    ok(postMedia.status === 404, 'post-wipe: old /media/q/:hash returns 404');
   }
 }
 
@@ -5242,6 +5271,240 @@ async function slidingSessionTests() {
   }
 }
 
+async function perfRegressionTests() {
+  section('Perf Phase 1: CSP nonces on Express path variants, socket untracking, branding ETag/lite, encoding q=0');
+  {
+    const { cookie: adminCookie } = await loginAs('admin', process.env.ADMIN_TOKEN);
+    // 1. Path variants (trailing slash, uppercase) must still carry a per-response CSP nonce and framability header.
+    for (const urlPath of ['/auth/login/', '/AUTH/LOGIN', '/host/', '/HOST/', '/admin/', '/Present/']) {
+      const r = await request('GET', urlPath, { headers: { Cookie: adminCookie } });
+      const csp = r.headers['content-security-policy'] || '';
+      const m = csp.match(/'nonce-([A-Za-z0-9+/=]+)'/);
+      ok(r.status === 200 && !!m, `${urlPath} returns 200 with CSP nonce`);
+      ok(m && r.body.includes(`nonce="${m[1]}"`), `${urlPath} HTML script tag matches CSP nonce`);
+    }
+    const prevHost = await request('GET', '/HOST/?preview=1', { headers: { Cookie: adminCookie } });
+    ok(prevHost.status === 200 && prevHost.headers['x-frame-options'] === 'SAMEORIGIN' && /frame-ancestors 'self'/.test(prevHost.headers['content-security-policy'] || ''), '/HOST/?preview=1 honours framable header');
+
+    // 2. Accept-Encoding q=0 must not compress.
+    const noEnc = await request('GET', '/', { headers: { 'Accept-Encoding': 'br;q=0, gzip;q=0' } });
+    ok(!noEnc.headers['content-encoding'], 'Accept-Encoding: br;q=0, gzip;q=0 sends uncompressed body');
+    const gzEnc = await request('GET', '/', { headers: { 'Accept-Encoding': 'gzip' } });
+    ok(gzEnc.headers['content-encoding'] === 'gzip', 'Accept-Encoding: gzip sends gzip body');
+
+    // 3. /branding.json?lite=1 omits logoDataUri and supports weak ETag / 304.
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const adminWs = await openWs({ cookie: adminCookie });
+    adminWs.send(JSON.stringify({ type: 'admin:hello' }));
+    await waitMessage(adminWs, m => m.type === 'admin:init');
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'branding:update', payload: { branding: { logoDataUri: tinyPng } } }));
+    await waitMessage(adminWs, m => m.type === 'branding:saved');
+
+    const fullR = await request('GET', '/branding.json');
+    const liteR = await request('GET', '/branding.json?lite=1');
+    ok(JSON.parse(fullR.body).logoDataUri === tinyPng, '/branding.json includes logoDataUri');
+    ok(JSON.parse(liteR.body).logoDataUri === '', '/branding.json?lite=1 omits logoDataUri');
+    ok(typeof liteR.headers.etag === 'string' && liteR.headers.etag.startsWith('W/"'), '/branding.json returns a weak ETag');
+    const notMod = await request('GET', '/branding.json?lite=1', { headers: { 'If-None-Match': `"other", ${liteR.headers.etag}` } });
+    ok(notMod.status === 304, '/branding.json returns 304 when If-None-Match matches');
+
+    // Restore empty logo so later tests see clean state.
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'branding:update', payload: { branding: { logoDataUri: '' } } }));
+    await waitMessage(adminWs, m => m.type === 'branding:saved');
+
+    // 4. Signed-in admin socket that joins as a player is untracked from adminSockets (stops getting admin:state).
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'reset-game' } }));
+    const lobby = await waitMessage(adminWs, m => m.type === 'admin:state' && m.state.phase === 'lobby');
+    const adminAsPlayer = await openWs({ cookie: adminCookie });
+    let leakedAdminAfterJoin = false;
+    let joined = false;
+    adminAsPlayer.on('message', raw => {
+      try {
+        const m = JSON.parse(raw);
+        if (m.type === 'player:joined') joined = true;
+        else if (joined && m.type === 'admin:state') leakedAdminAfterJoin = true;
+      } catch {}
+    });
+    adminAsPlayer.send(JSON.stringify({ type: 'player:join', name: 'AdminPhone', email: 'adminphone@example.com', joinCode: lobby.state.joinCode }));
+    await new Promise(r => setTimeout(r, 150));
+    // Trigger another player join to provoke a dashboard broadcast.
+    const other = await openWs();
+    other.send(JSON.stringify({ type: 'player:join', name: 'OtherPhone', email: 'otherphone@example.com', joinCode: lobby.state.joinCode }));
+    await new Promise(r => setTimeout(r, 150));
+    ok(joined && !leakedAdminAfterJoin, 'admin-cookie socket that joins as a player stops receiving admin:state');
+
+    // 5. Host-role socket on /present does not receive duplicate host:state.
+    const { cookie: hostCookie } = await loginAs('host', process.env.HOST_TOKEN);
+    const presWs = await openWs({ cookie: hostCookie });
+    let presGotHostState = false;
+    let presGotPresentState = false;
+    presWs.on('message', raw => {
+      try {
+        const m = JSON.parse(raw);
+        if (m.type === 'present:state') presGotPresentState = true;
+        if (m.type === 'host:state') presGotHostState = true;
+      } catch {}
+    });
+    presWs.send(JSON.stringify({ type: 'present:hello' }));
+    await new Promise(r => setTimeout(r, 100));
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'reset-game' } }));
+    await new Promise(r => setTimeout(r, 150));
+    ok(presGotPresentState && !presGotHostState, '/present socket signed in as host receives present:state without duplicate host:state');
+
+    try { other.close(); adminAsPlayer.close(); presWs.close(); adminWs.close(); } catch {}
+  }
+
+  section('Perf Phase 3: /media/q/:hash question images + SVG sandbox CSP + stat-cached packs/sessions');
+  {
+    const zlib = require('zlib');
+    const { cookie: adminCookie } = await loginAs('admin', process.env.ADMIN_TOKEN);
+    const { cookie: hostCookie } = await loginAs('host', process.env.HOST_TOKEN);
+    const adminWs = await openWs({ cookie: adminCookie });
+    adminWs.send(JSON.stringify({ type: 'admin:hello' }));
+    await waitMessage(adminWs, m => m.type === 'admin:init');
+
+    const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>', 'utf8');
+    const svgUri = 'data:image/svg+xml;base64,' + svgBytes.toString('base64');
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const pngBytes = Buffer.from(pngBase64, 'base64');
+    const pngUri = 'data:image/png;base64,' + pngBase64;
+    adminWs.send(JSON.stringify({
+      type: 'admin:action',
+      action: 'questions:update',
+      payload: {
+        main: [
+          { q: 'Inspect the icon', options: ['A', 'B', 'C', 'D'], correct: 0, lesson: 'Lesson 1', image: svgUri, imageAlt: 'Icon' },
+          { q: 'Inspect the pixel', options: ['A', 'B', 'C', 'D'], correct: 1, lesson: 'Lesson 2', image: pngUri, imageAlt: 'Pixel' }
+        ],
+        bonus: []
+      }
+    }));
+    const qMsg = await waitMessage(adminWs, m => m.type === 'admin:questions');
+    ok(qMsg.questions[0].image === svgUri && qMsg.questions[1].image === pngUri, 'admin:questions keeps the original data URIs for editing/export');
+    const onDiskBank = JSON.parse(fs.readFileSync(QUESTIONS_PATH, 'utf8'));
+    ok(onDiskBank.main[0].image === svgUri && onDiskBank.main[1].image === pngUri, 'on-disk questions.json retains the original data URIs');
+
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'reset-game' } }));
+    const lobby = await waitMessage(adminWs, m => m.type === 'admin:state' && m.state.phase === 'lobby');
+    const hostWs = await openWs({ cookie: hostCookie });
+    hostWs.send(JSON.stringify({ type: 'host:hello' }));
+    await waitMessage(hostWs, m => m.type === 'host:state' && m.state.phase === 'lobby');
+    const presWs = await openWs({ cookie: hostCookie });
+    presWs.send(JSON.stringify({ type: 'present:hello' }));
+    await waitMessage(presWs, m => m.type === 'present:state' && m.state.phase === 'lobby');
+
+    const pWs = await openWs();
+    pWs.send(JSON.stringify({ type: 'player:join', name: 'MediaTest', email: 'mediatest@example.com', joinCode: lobby.state.joinCode }));
+    await waitMessage(pWs, m => m.type === 'player:joined');
+
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'start-game' } }));
+    const [hostQ, presQ, playerQ] = await Promise.all([
+      waitMessage(hostWs, m => m.type === 'host:state' && m.state.phase === 'question'),
+      waitMessage(presWs, m => m.type === 'present:state' && m.state.phase === 'question'),
+      waitMessage(pWs, m => m.type === 'player:state' && m.state.phase === 'question')
+    ]);
+    const mediaUrl = playerQ.state.question && playerQ.state.question.image;
+    ok(typeof mediaUrl === 'string' && /^\/media\/q\/[a-f0-9]{32}$/.test(mediaUrl), 'player:state serves /media/q/<hash> instead of raw base64', mediaUrl);
+    ok(hostQ.state.currentQuestion && hostQ.state.currentQuestion.image === mediaUrl, 'host:state serves matching /media/q/<hash>');
+    ok(presQ.state.currentQuestion && presQ.state.currentQuestion.image === mediaUrl, 'present:state serves matching /media/q/<hash>');
+
+    const rImg = await request('GET', mediaUrl);
+    ok(rImg.status === 200 && rImg.headers['content-type'].startsWith('image/svg+xml'), 'GET /media/q/:hash returns 200 with image/svg+xml MIME');
+    ok(rImg.body === svgBytes.toString('utf8'), 'GET /media/q/:hash returns decoded SVG bytes');
+    ok(/immutable/.test(rImg.headers['cache-control'] || ''), 'GET /media/q/:hash sets immutable Cache-Control');
+    ok(rImg.headers['x-content-type-options'] === 'nosniff', 'GET /media/q/:hash sets X-Content-Type-Options: nosniff');
+    ok(rImg.headers['cross-origin-resource-policy'] === 'same-origin', 'GET /media/q/:hash sets Cross-Origin-Resource-Policy: same-origin');
+    ok(rImg.headers['content-security-policy'] === "default-src 'none'; sandbox; style-src 'unsafe-inline'; frame-ancestors 'none'", 'GET /media/q/:hash sets exact sandboxed CSP');
+    const r304 = await request('GET', mediaUrl, { headers: { 'If-None-Match': rImg.headers.etag } });
+    ok(r304.status === 304 && /accept-encoding/i.test(r304.headers.vary || ''), 'GET /media/q/:hash returns 304 with Vary: Accept-Encoding on matching ETag');
+
+    // SVG gzip negotiation: gzip, gzip;q=0.5, gzip;q=0, br-only.
+    const rSvgGz = await request('GET', mediaUrl, { headers: { 'Accept-Encoding': 'gzip' } });
+    ok(rSvgGz.status === 200 && rSvgGz.headers['content-encoding'] === 'gzip' && zlib.gunzipSync(rSvgGz.buffer).equals(svgBytes), 'SVG /media/q/:hash negotiates gzip and decompresses to exact bytes');
+    const rSvgQ05 = await request('GET', mediaUrl, { headers: { 'Accept-Encoding': 'gzip;q=0.5' } });
+    ok(rSvgQ05.status === 200 && rSvgQ05.headers['content-encoding'] === 'gzip', 'SVG /media/q/:hash honours gzip;q=0.5 (does not misread as q=0)');
+    const rSvgQ0 = await request('GET', mediaUrl, { headers: { 'Accept-Encoding': 'gzip;q=0' } });
+    ok(rSvgQ0.status === 200 && !rSvgQ0.headers['content-encoding'] && rSvgQ0.body === svgBytes.toString('utf8'), 'SVG /media/q/:hash serves identity when gzip;q=0');
+    const rSvgBr = await request('GET', mediaUrl, { headers: { 'Accept-Encoding': 'br' } });
+    ok(rSvgBr.status === 200 && !rSvgBr.headers['content-encoding'] && rSvgBr.body === svgBytes.toString('utf8'), 'SVG /media/q/:hash serves identity when only br is accepted');
+
+    // Advance to Q2 to verify PNG binary round-trip (no gzip on already-compressed PNG).
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'close-question' } }));
+    await waitMessage(hostWs, m => m.type === 'host:state' && m.state.phase === 'reveal');
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'next-question' } }));
+    const hostQ2 = await waitMessage(hostWs, m => m.type === 'host:state' && m.state.phase === 'question' && m.state.questionIndex === 1);
+    const pngUrl = hostQ2.state.currentQuestion && hostQ2.state.currentQuestion.image;
+    ok(typeof pngUrl === 'string' && /^\/media\/q\/[a-f0-9]{32}$/.test(pngUrl) && pngUrl !== mediaUrl, 'Q2 PNG emits distinct /media/q/<hash>');
+    const rPng = await request('GET', pngUrl, { headers: { 'Accept-Encoding': 'gzip, br' } });
+    ok(rPng.status === 200 && rPng.headers['content-type'] === 'image/png' && !rPng.headers['content-encoding'], 'PNG /media/q/:hash returns image/png without gzip');
+    ok(rPng.buffer.equals(pngBytes), 'PNG /media/q/:hash returns exact decoded binary bytes');
+
+    const rBad = await request('GET', '/media/q/not-a-hash');
+    const rMiss = await request('GET', '/media/q/' + '0'.repeat(32));
+    ok(rBad.status === 404 && rMiss.status === 404, 'bad and unknown /media/q/:hash return 404');
+
+    // Clearing the question bank drops the media entries (404) so stale images aren't retained.
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'game:host-action', payload: { hostAction: 'return-to-lobby' } }));
+    await waitMessage(adminWs, m => m.type === 'admin:state' && m.state.phase === 'lobby');
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'questions:reset-defaults' }));
+    await waitMessage(adminWs, m => m.type === 'admin:questions');
+    const [rGoneSvg, rGonePng] = await Promise.all([request('GET', mediaUrl), request('GET', pngUrl)]);
+    ok(rGoneSvg.status === 404 && rGonePng.status === 404, 'replaced question bank releases old /media/q/:hash entries');
+
+    // Stat-cached listPacks(): save -> rename -> out-of-band edit -> corrupt negative cache -> out-of-band delete.
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'packs:save', payload: { title: 'StatCache Pack A' } }));
+    const savedPacks = await waitMessage(adminWs, m => m.type === 'packs:list');
+    const packEntry = savedPacks.packs.find(p => p.title === 'StatCache Pack A');
+    ok(!!packEntry, 'stat-cache packs: saved pack appears in listPacks');
+    const packFile = path.join(srv.PACKS_DIR, packEntry.id + '.json');
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'packs:rename', payload: { packId: packEntry.id, title: 'StatCache Pack B' } }));
+    await waitMessage(adminWs, m => m.type === 'packs:list');
+    ok((srv.listPacks().find(p => p.id === packEntry.id) || {}).title === 'StatCache Pack B', 'stat-cache packs: rename updates cached summary immediately');
+    // Out-of-band edit on disk (bump mtime + change size).
+    const rawPack = JSON.parse(fs.readFileSync(packFile, 'utf8'));
+    rawPack.title = 'StatCache Pack External Edit';
+    fs.writeFileSync(packFile, JSON.stringify(rawPack, null, 2), 'utf8');
+    const futurePackT = new Date(Date.now() + 5000);
+    fs.utimesSync(packFile, futurePackT, futurePackT);
+    ok((srv.listPacks().find(p => p.id === packEntry.id) || {}).title === 'StatCache Pack External Edit', 'stat-cache packs: out-of-band disk edit invalidates cache');
+    // Corrupt pack file is skipped cleanly and negative-cached across repeat calls.
+    const corruptPackFile = path.join(srv.PACKS_DIR, 'corrupt-stat-pack.json');
+    fs.writeFileSync(corruptPackFile, '{not-valid-json', 'utf8');
+    ok(!srv.listPacks().some(p => p.id === 'corrupt-stat-pack') && !srv.listPacks().some(p => p.id === 'corrupt-stat-pack'), 'stat-cache packs: corrupt pack file is skipped cleanly on repeat listPacks calls');
+    fs.unlinkSync(corruptPackFile);
+    fs.unlinkSync(packFile);
+    ok(!srv.listPacks().some(p => p.id === packEntry.id), 'stat-cache packs: out-of-band delete prunes cached summary');
+
+    // Stat-cached listSessions(): create -> rename via WS -> out-of-band edit -> out-of-band delete.
+    fs.mkdirSync(srv.SESSIONS_DIR, { recursive: true });
+    const sessId = '20260101-120000-a1b2c3';
+    const sessFile = path.join(srv.SESSIONS_DIR, sessId + '.json');
+    const sessRec = {
+      schemaVersion: 1, id: sessId, title: 'StatCache Session 1',
+      startedAt: '2026-01-01T11:55:00.000Z', endedAt: '2026-01-01T12:00:00.000Z', outcome: 'ended',
+      quizTitle: 'Test Quiz', category: '',
+      players: [], stats: { playerCount: 0, aliveAtEnd: 0, questionsAsked: 0 },
+      questions: { main: [], bonus: [] }
+    };
+    fs.writeFileSync(sessFile, JSON.stringify(sessRec), 'utf8');
+    ok((srv.listSessions().find(s => s.id === sessId) || {}).title === 'StatCache Session 1', 'stat-cache sessions: newly written session appears in listSessions');
+    adminWs.send(JSON.stringify({ type: 'admin:action', action: 'sessions:rename', payload: { sessionId: sessId, title: 'StatCache Session Renamed' } }));
+    await waitMessage(adminWs, m => m.type === 'sessions:list');
+    ok((srv.listSessions().find(s => s.id === sessId) || {}).title === 'StatCache Session Renamed', 'stat-cache sessions: sessions:rename updates cached summary immediately');
+    const rawSess = JSON.parse(fs.readFileSync(sessFile, 'utf8'));
+    rawSess.title = 'StatCache Session Edited';
+    fs.writeFileSync(sessFile, JSON.stringify(rawSess, null, 2), 'utf8');
+    const futureSessT = new Date(Date.now() + 5000);
+    fs.utimesSync(sessFile, futureSessT, futureSessT);
+    ok((srv.listSessions().find(s => s.id === sessId) || {}).title === 'StatCache Session Edited', 'stat-cache sessions: out-of-band edit invalidates cache');
+    fs.unlinkSync(sessFile);
+    ok(!srv.listSessions().some(s => s.id === sessId), 'stat-cache sessions: out-of-band delete prunes cached summary');
+
+    // Clean up any auto-snapshot pack created if needed; leave defaults loaded.
+    try { pWs.close(); presWs.close(); hostWs.close(); adminWs.close(); } catch {}
+  }
+}
+
 // ----------------------------------------------------------------------------
 // Run everything
 // ----------------------------------------------------------------------------
@@ -5288,6 +5551,7 @@ async function slidingSessionTests() {
     await questionPreviewTests();
     await sessionHistoryTests();
     await slidingSessionTests();
+    await perfRegressionTests();
     await a11yMarkupTests();
     await stateSweepTests(); // fast-forwards the sweep clock: every earlier session / magic link expires here
     await dataWipeTests();   // run last — it removes data files
